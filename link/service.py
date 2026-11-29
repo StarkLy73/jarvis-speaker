@@ -11,7 +11,8 @@ from runtime.frames import KIND_EOS, KIND_JSON, KIND_PCM, FrameClient, FrameServ
 from runtime.layout import down_port, up_port
 
 from .inbox import Inbox
-from .uplink import LoopbackUplink, NullUplink, TcpUplink
+from .session import JarvisUplink
+from .uplink import LoopbackUplink, NullUplink
 
 log = logging.getLogger("link")
 
@@ -19,7 +20,7 @@ log = logging.getLogger("link")
 class Service:
     def __init__(self, uplink):
         self.uplink = uplink
-        self.client = Client("link", "0.2.0", ["link/1"])
+        self.client = Client("link", "0.3.0", ["link/1"])
         self.turn = ""
         self.play = ""
         self._stop = False
@@ -159,5 +160,5 @@ def make_uplink(server: str, loopback: bool):
         log.info("Петля: услышанное вернётся в динамик")
         return LoopbackUplink()
     if server:
-        return TcpUplink(server)
+        return JarvisUplink(server)
     return NullUplink()
