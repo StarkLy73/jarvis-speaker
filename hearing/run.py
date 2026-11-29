@@ -131,6 +131,8 @@ def main(argv=None):
     p.add_argument("--no-leds", action="store_true", help="выключить отладочную индикацию кольца")
     p.add_argument("--card", default="seeed4micvoicec", help="карта amixer для общей PGA")
     p.add_argument("--out", default="", help="писать моно 16 кГц подтверждённых фраз в wav")
+    p.add_argument("--bus", action="store_true",
+                   help="отдать фразу на шину колонки и не трогать регулятор карты")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     hearing = Hearing(leds=not args.no_leds, model_dir=args.model_dir,
@@ -142,6 +144,11 @@ def main(argv=None):
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(16000)
+    edge = None
+    if args.bus:
+        from .edge import Edge
+        edge = Edge()
+        edge.start()
     mic = None
     try:
         mic = _Mic(args.device)
@@ -151,10 +158,17 @@ def main(argv=None):
                 raw = mic.frames.get(timeout=0.2)
             except queue.Empty:
                 hearing.on_idle()
+                if edge is not None and hearing.mode == "listen":
+                    edge.note_listen()
                 continue
             samples, peak = samples_from_s32(raw, CHANNELS)
             pga.observe(peak)
             step = hearing.push(samples)
+            if edge is not None:
+                if edge.observe(step) == "release":
+                    hearing.release()
+                elif step.mode == "listen":
+                    edge.note_listen()
             if step.rejected:
                 log.info("Сброс кодового слова")
             if step.phrase is not None and wav is not None:
@@ -170,6 +184,8 @@ def main(argv=None):
     finally:
         if mic is not None:
             mic.close()
+        if edge is not None:
+            edge.close()
         hearing.close()
         if wav is not None:
             wav.close()
