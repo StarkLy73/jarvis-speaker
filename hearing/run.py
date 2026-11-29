@@ -1,0 +1,180 @@
+"""Живой прогон на плате: AC108, общая PGA, модуль слуха, отладочное кольцо.
+
+    python -m hearing                 # модель jarvis.onnx рядом с мел- и эмбеддинг-моделями
+    python -m hearing --loud          # без модели, срабатывание по громкости луча
+    python -m hearing --no-leds       # та же логика, кольцо погашено
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import math
+import os
+import queue
+import select
+import subprocess
+import sys
+import threading
+import time
+import wave
+
+import numpy as np
+
+from .pipeline import Hearing
+from .pga import Pga, amixer_apply, samples_from_s32
+
+log = logging.getLogger("hearing.run")
+
+DEVICE = "hw:seeed4micvoicec,0"
+RATE = 48000
+CHANNELS = 4
+CHUNK = 960                 # 20 мс
+
+
+def _capture(device: str):
+    cmd = ["arecord", "-D", device, "-f", "S32_LE", "-r", str(RATE),
+           "-c", str(CHANNELS), "-t", "raw", "-q", "-B", "400000"]
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+
+
+def _drain_err(proc):
+    if proc.stderr is None:
+        return
+    try:
+        ready, _, _ = select.select([proc.stderr], [], [], 0)
+    except (OSError, ValueError):
+        return
+    if not ready:
+        return
+    try:
+        data = os.read(proc.stderr.fileno(), 4096)
+    except OSError:
+        return
+    text = data.decode("utf-8", "replace").strip()
+    if text:
+        log.warning("arecord: %s", text)
+
+
+class _Mic:
+    """Читает микрофон непрерывно. Тяжёлая проверка слова не должна его останавливать."""
+
+    def __init__(self, device: str):
+        self.device = device
+        self.need = CHUNK * CHANNELS * 4
+        self.frames = queue.Queue(maxsize=int(8.0 * RATE / CHUNK))
+        self._stop = threading.Event()
+        self._proc = None
+        self._thread = threading.Thread(target=self._run, name="mic", daemon=True)
+        self._thread.start()
+
+    def _offer(self, frame: bytes):
+        try:
+            self.frames.put_nowait(frame)
+            return
+        except queue.Full:
+            pass
+        try:
+            self.frames.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            self.frames.put_nowait(frame)
+        except queue.Full:
+            log.warning("Кадр микрофона потерян: обработка не успевает")
+
+    def _run(self):
+        while not self._stop.is_set():
+            proc = _capture(self.device)
+            self._proc = proc
+            pending = bytearray()
+            while not self._stop.is_set() and proc.poll() is None:
+                _drain_err(proc)
+                try:
+                    ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+                except (OSError, ValueError):
+                    break
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                pending += chunk
+                while len(pending) >= self.need:
+                    self._offer(bytes(pending[:self.need]))
+                    del pending[:self.need]
+            _drain_err(proc)
+            code = proc.poll()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            if not self._stop.is_set():
+                log.warning("Захват микрофона завершился (код %s), запускаю снова", code)
+                time.sleep(0.2)
+
+    def close(self):
+        self._stop.set()
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        self._thread.join(timeout=2)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Слух колонки на решётке AC108")
+    p.add_argument("--device", default=DEVICE)
+    p.add_argument("--model-dir", default=None)
+    p.add_argument("--word", action="append", default=None, help="имя модели, можно несколько раз")
+    p.add_argument("--loud", action="store_true", help="отладка без модели: слово = громкий луч")
+    p.add_argument("--no-leds", action="store_true", help="выключить отладочную индикацию кольца")
+    p.add_argument("--card", default="seeed4micvoicec", help="карта amixer для общей PGA")
+    p.add_argument("--out", default="", help="писать моно 16 кГц подтверждённых фраз в wav")
+    args = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    hearing = Hearing(leds=not args.no_leds, model_dir=args.model_dir,
+                      names=args.word, loud=args.loud)
+    pga = Pga(lambda db: amixer_apply(db, args.card))
+    wav = None
+    if args.out:
+        wav = wave.open(args.out, "wb")
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+    mic = None
+    try:
+        mic = _Mic(args.device)
+        log.info("Слушаю %s. Кольцо: %s", args.device, "выкл" if args.no_leds else "отладка")
+        while True:
+            try:
+                raw = mic.frames.get(timeout=0.2)
+            except queue.Empty:
+                hearing.on_idle()
+                continue
+            samples, peak = samples_from_s32(raw, CHANNELS)
+            pga.observe(peak)
+            step = hearing.push(samples)
+            if step.rejected:
+                log.info("Сброс кодового слова")
+            if step.phrase is not None and wav is not None:
+                wav.writeframes(step.phrase.tobytes())
+            if step.live is not None and wav is not None:
+                wav.writeframes(np.asarray(step.live, np.int16).tobytes())
+            if step.phrase is not None:
+                az = step.azimuth
+                deg = "" if az is None else f", {math.degrees(az) % 360:.0f}°"
+                log.info("Фраза «%s» на сервер%s, %d отсчётов", step.word, deg, len(step.phrase))
+    except KeyboardInterrupt:
+        log.info("Стоп")
+    finally:
+        if mic is not None:
+            mic.close()
+        hearing.close()
+        if wav is not None:
+            wav.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

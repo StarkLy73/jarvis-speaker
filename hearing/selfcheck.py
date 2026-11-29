@@ -1,0 +1,153 @@
+"""Проверка слуха без платы: плоская волна, проверка сдвигов, кольцо, короткое эхо.
+
+    python -m hearing.selfcheck
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from .aec import MicBank
+from .confirm import confirm_pcm
+from .doa import estimate
+from .dsp import fractional_shift
+from .geom import angle_diff, arrival_delays, positions
+from .leds import GREEN, listen_pixels, track_pixels, wake_pixels
+from .pipeline import Hearing
+from .wake import LoudWake
+
+
+def _check(cond, text):
+    if not cond:
+        raise SystemExit("не сошлось: " + text)
+    print("ок:", text)
+
+
+def _wave(azimuth: float, n: int, rate: int = 48000, amp: float = 0.25, seed: int = 0):
+    """Полоса 1–2,8 кГц — та же, по которой ищется направление. Не чистый тон."""
+    pos = positions(4)
+    delays = arrival_delays(pos, azimuth, rate)
+    rng = np.random.default_rng(seed)
+    spec = np.fft.rfft(rng.normal(0, 1.0, n))
+    freq = np.fft.rfftfreq(n, 1.0 / rate)
+    spec[(freq < 1000.0) | (freq > 2800.0)] = 0
+    src = np.fft.irfft(spec, n)
+    peak = float(np.max(np.abs(src))) or 1.0
+    src = src / peak * amp
+    x = np.zeros((n, 4), np.float32)
+    for c in range(4):
+        x[:, c] = fractional_shift(src, float(delays[c]))
+    return x
+
+
+def check_direction():
+    rate = 48000
+    target = math.radians(20.0)
+    x = _wave(target, 8192, rate)
+    _delays, sharp, az = estimate(x, rate)
+    _check(sharp, "голос даёт острый пик")
+    _check(az is not None, "у голоса есть азимут")
+    err = math.degrees(angle_diff(az, target))
+    _check(err < 15.0, f"азимут {math.degrees(az):.1f}° при источнике 20° (ошибка {err:.1f}°)")
+    noise = np.random.default_rng(1).normal(0, 0.05, (8192, 4))
+    _d, sharp_n, _az = estimate(noise, rate)
+    _check(not sharp_n, "шум не даёт острого пика")
+
+
+def check_confirm():
+    pcm = np.zeros(16000, np.int16)
+    pcm[2000:] = 8000
+
+    def score(chunk):
+        x = np.asarray(chunk, np.float32)
+        if len(x) == 0:
+            return 0.0
+        return float(np.mean(np.abs(x)) / 32768.0)
+
+    ok, scores = confirm_pcm(pcm, score, 0.05)
+    _check(ok and len(scores) == 3, f"три сдвига приняты {scores}")
+    ok_hi, _ = confirm_pcm(pcm, score, 0.9)
+    _check(not ok_hi, "высокий порог отклоняет сдвиги")
+
+
+def check_leds():
+    px = listen_pixels()
+    _check(all(p == (255, 255, 255) for p in px), "режим слушания — белое кольцо")
+    angles = np.deg2rad(np.arange(0, 360, 45))
+    energy = np.array([0.1, 4.0, 0.2, 0.3, 0.4, 0.5, 0.2, 0.1])
+    wake = wake_pixels(angles, energy)
+    greens = [p for p in wake if p[1] > p[0] and p[1] > 40]
+    reds = [p for p in wake if p[0] > p[1] and p[0] > 40]
+    _check(bool(greens) and bool(reds), "кодовое слово красит сильный сектор зелёным, слабый красным")
+    track = track_pixels(0.4)
+    _check(any(p[1] > 0 and p[0] == 0 for p in track), "слежение оставляет зелёный сектор")
+    _check(track_pixels(0.4) != [GREEN] * 12, "горит сектор, а не всё кольцо")
+
+
+def check_pipeline():
+    det = LoudWake(rms=0.02, hold_s=0.25)
+    ear = Hearing(detector=det, leds=False, pause_s=30)
+    rate = 48000
+    hop = 960
+    quiet = np.random.default_rng(2).normal(0, 0.001, (rate // 2, 4)).astype(np.float32)
+    tone = _wave(math.radians(20.0), rate, rate)
+    audio = np.concatenate([quiet, tone], axis=0)
+    confirmed = None
+    for i in range(0, len(audio), hop):
+        step = ear.push(audio[i:i + hop])
+        if step.phrase is not None:
+            confirmed = step
+            break
+    _check(confirmed is not None, "громкий луч проходит проверку сдвигов")
+    err = math.degrees(angle_diff(confirmed.azimuth, math.radians(20.0)))
+    _check(err < 25.0, f"после слова азимут около 20° (ошибка {err:.1f}°)")
+    moved = _wave(math.radians(35.0), 8192 + hop, rate)
+    last = confirmed.azimuth
+    for i in range(0, len(moved), hop):
+        step = ear.push(moved[i:i + hop])
+        last = step.azimuth
+    err_near = math.degrees(angle_diff(last, math.radians(35.0)))
+    _check(err_near < 20.0, f"луч едет за человеком на 35° (сейчас {math.degrees(last):.1f}°)")
+    far = _wave(math.radians(200.0), 8192 + hop, rate)
+    held = last
+    for i in range(0, len(far), hop):
+        step = ear.push(far[i:i + hop])
+        held = step.azimuth
+    jump = math.degrees(angle_diff(held, last))
+    _check(jump < 25.0, f"чужой голос с другой стороны луч не перехватывает (сдвиг {jump:.1f}°)")
+    ear.close()
+
+
+def check_aec():
+    rate = 16000
+    n = rate
+    rng = np.random.default_rng(3)
+    ref = rng.normal(0, 0.1, n).astype(np.float32)
+    delay = 100
+    echo = np.zeros((n, 4), np.float32)
+    echo[delay:, :] = 0.8 * ref[:-delay, None]
+    bank = MicBank(4, rate, 80)
+    hop = bank.n
+    out = []
+    for i in range(0, n - hop + 1, hop):
+        out.append(bank.process(echo[i:i + hop], ref[i:i + hop], adapt=True))
+    y = np.concatenate(out, axis=0)
+    tail = slice(-rate // 5, None)
+    before = float(np.mean(echo[tail] ** 2))
+    after = float(np.mean(y[tail] ** 2)) + 1e-12
+    _check(after < before * 0.25, f"эхо в хвосте ослабло ({10 * math.log10(before / after):.1f} дБ)")
+
+
+def main():
+    check_direction()
+    check_confirm()
+    check_leds()
+    check_aec()
+    check_pipeline()
+    print("самопроверка пройдена")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
