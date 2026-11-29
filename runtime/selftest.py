@@ -176,11 +176,86 @@ def _play_done(sup: Supervisor) -> bool:
     )
 
 
+def test_inbox(home: Path) -> None:
+    import base64
+    import hashlib
+    import io
+    import json
+    import zipfile
+
+    from link.inbox import Inbox
+
+    os.environ["JARVIS_HOME"] = str(home)
+    blob = _zip({
+        "playback/__init__.py": "",
+        "playback/__main__.py": "raise SystemExit(0)\n",
+        "playback/manifest.json": json.dumps({
+            "name": "playback",
+            "version": "0.1.1",
+            "provides": ["playback/1"],
+            "requires": ["bus/1", "hearing/1", "link/1"],
+        }),
+    })
+    box = Inbox(lambda: False)
+    if box.begin({"name": "nope"})["state"] != "failed":
+        raise AssertionError("чужое имя модуля принято")
+    status = box.begin({
+        "name": "playback",
+        "version": "0.1.1",
+        "sha256": hashlib.sha256(blob).hexdigest(),
+    })
+    if status["state"] != "receiving":
+        raise AssertionError(status)
+    chunks = [blob[i:i + 400] for i in range(0, len(blob), 400)]
+    for index, chunk in enumerate(chunks):
+        status = box.part({
+            "name": "playback",
+            "part": index,
+            "parts": len(chunks),
+            "data": base64.b64encode(chunk).decode("ascii"),
+        })
+        if status is None or status["state"] != "receiving":
+            raise AssertionError(status)
+    status = box.apply({"name": "playback"})
+    if status["state"] != "staged" or load()["playback"]["current"] != status["slot"]:
+        raise AssertionError(status)
+
+    busy = Inbox(lambda: True)
+    if busy.begin({"name": "hearing"})["state"] != "busy":
+        raise AssertionError("занятая колонка приняла пакет")
+
+    slipped = _zip({"../evil.txt": "no"})
+    bad = Inbox(lambda: False)
+    bad.begin({"name": "playback", "sha256": hashlib.sha256(slipped).hexdigest()})
+    bad.part({
+        "name": "playback",
+        "part": 0,
+        "parts": 1,
+        "data": base64.b64encode(slipped).decode("ascii"),
+    })
+    status = bad.apply({"name": "playback"})
+    if status["state"] != "failed" or load()["playback"]["version"] != "0.1.1":
+        raise AssertionError(status)
+
+
+def _zip(files: dict[str, str]) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for name, text in files.items():
+            archive.writestr(name, text)
+    return buf.getvalue()
+
+
 def main() -> int:
     test_resample()
     test_contracts()
     with tempfile.TemporaryDirectory() as raw:
         test_state(Path(raw))
+    with tempfile.TemporaryDirectory() as raw:
+        test_inbox(Path(raw))
     with tempfile.TemporaryDirectory() as raw:
         test_audio(Path(raw))
     with tempfile.TemporaryDirectory() as raw:

@@ -38,6 +38,9 @@ class NullUplink:
     def play_done(self, play: str, reason: str) -> None:
         return
 
+    def report(self, msg: dict) -> None:
+        return
+
     def stop(self) -> None:
         return
 
@@ -72,6 +75,9 @@ class LoopbackUplink:
         self.started = False
 
     def play_done(self, play: str, reason: str) -> None:
+        return
+
+    def report(self, msg: dict) -> None:
         return
 
     def stop(self) -> None:
@@ -109,6 +115,9 @@ class TcpUplink:
 
     def play_done(self, play: str, reason: str) -> None:
         self._send_json({"type": "play_done", "play": play, "reason": reason})
+
+    def report(self, msg: dict) -> None:
+        self._send_json(msg)
 
     def stop(self) -> None:
         self._stop.set()

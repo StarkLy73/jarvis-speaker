@@ -10,6 +10,7 @@ from runtime.client import Client
 from runtime.frames import KIND_EOS, KIND_JSON, KIND_PCM, FrameClient, FrameServer
 from runtime.layout import down_port, up_port
 
+from .inbox import Inbox
 from .uplink import LoopbackUplink, NullUplink, TcpUplink
 
 log = logging.getLogger("link")
@@ -18,13 +19,14 @@ log = logging.getLogger("link")
 class Service:
     def __init__(self, uplink):
         self.uplink = uplink
-        self.client = Client("link", "0.1.0", ["link/1"])
+        self.client = Client("link", "0.2.0", ["link/1"])
         self.turn = ""
         self.play = ""
         self._stop = False
         self._up_q: queue.Queue = queue.Queue()
         self._local: queue.Queue = queue.Queue()
         self.down: FrameServer | None = None
+        self.inbox = Inbox(self._busy)
 
     def run(self) -> None:
         self.client.start()
@@ -114,6 +116,25 @@ class Service:
                     turn=str(ev.get("turn") or ""), reason="server")
             elif kind == "volume":
                 self.client.send("playback", "volume", value=ev.get("value", 1))
+            elif kind in ("module_begin", "module_part", "module_apply", "module_cancel"):
+                self._module(ev)
+
+    def _busy(self) -> bool:
+        return bool(self.turn or self.play)
+
+    def _module(self, ev: dict) -> None:
+        kind = ev.get("type")
+        if kind == "module_begin":
+            status = self.inbox.begin(ev)
+        elif kind == "module_part":
+            status = self.inbox.part(ev)
+        elif kind == "module_apply":
+            status = self.inbox.apply(ev)
+        else:
+            status = self.inbox.cancel(ev)
+        if status is not None:
+            log.info("Модуль %s: %s", status.get("name"), status.get("state"))
+            self.uplink.report(status)
 
     def _drain_bus(self) -> None:
         for msg in self.client.poll():

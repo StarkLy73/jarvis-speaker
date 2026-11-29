@@ -30,6 +30,13 @@ PLAY_DONE = "play_done"     # play, reason: eof|stop|error|next
 # link → шина → playback
 VOLUME = "volume"           # value 0..1
 
+# сервер → link → ядро. Соседи эти сообщения не видят.
+# module_begin   name, version, sha256
+# module_part    name, part, parts, data (base64, до 512 КБ)
+# module_apply   name
+# module_cancel  name
+# link → сервер: module_status  name, state: receiving|staged|failed|busy|idle
+
 # ядро → модуль
 PEER_DOWN = "peer_down"     # name
 SHUTDOWN = "shutdown"
