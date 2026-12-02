@@ -1,0 +1,698 @@
+// Конвейер: захват 4 каналов, воспроизведение и эхоподавление на одной шкале времени.
+//
+// Опора — это ровно те отсчёты, которые ушли в snd_pcm_writei. На каждый блок
+// пишется CLOCK_MONOTONIC и snd_pcm_delay: индекс у ЦАП равен
+// (сколько записано) − (сколько ещё стоит в буфере ALSA). Так буфер
+// наушников не зашит константой 988 мс и не уезжает при XRUN.
+// Остаток, которого драйвер не видит (ЦАП, воздух, уход часов), один на все
+// четыре канала и ищется корреляцией. Пока пик не найден, микрофоны идут
+// наружу как есть: фильтр не вычитает наугад.
+//
+// Фильтр короткий, 512 отсчётов (10.7 мс) на канал, общая опора. Длинный хвост
+// на этом динамике не добавлял подавления, а независимый сдвиг канала сломал
+// бы разницу прихода для направления речи.
+
+#include "spsc_ring.hpp"
+
+#include <alsa/asoundlib.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <complex>
+#include <csignal>
+#include <ctime>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+constexpr unsigned kRate = 48000;
+constexpr unsigned kChannels = 4;
+constexpr int kPeriod = 480;
+constexpr int kFft = 1024;
+constexpr int kHop = 512;
+constexpr int kTail = 512;
+constexpr std::size_t kMask = (1U << 18) - 1U; // 5.46 с опоры
+constexpr double kMu = 0.10;
+constexpr double kTwoPi = 6.283185307179586;
+
+std::atomic<bool> g_running{true};
+
+int64_t monotonicNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+void fft(std::complex<double>* a, int n, bool inverse) {
+    for (int i = 1, j = 0; i < n; ++i) {
+        int bit = n >> 1;
+        for (; (j & bit) != 0; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(a[i], a[j]);
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        const double ang = kTwoPi / static_cast<double>(len) * (inverse ? 1.0 : -1.0);
+        const std::complex<double> wlen(std::cos(ang), std::sin(ang));
+        for (int i = 0; i < n; i += len) {
+            std::complex<double> w(1.0, 0.0);
+            const int half = len >> 1;
+            for (int j = 0; j < half; ++j) {
+                const std::complex<double> u = a[i + j];
+                const std::complex<double> v = a[i + j + half] * w;
+                a[i + j] = u + v;
+                a[i + j + half] = u - v;
+                w *= wlen;
+            }
+        }
+    }
+    if (inverse) {
+        const double inv = 1.0 / static_cast<double>(n);
+        for (int i = 0; i < n; ++i) a[i] *= inv;
+    }
+}
+
+double energy(const float* p, int n) {
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) sum += static_cast<double>(p[i]) * p[i];
+    return sum;
+}
+
+double correlation(const float* a, const float* b, int n) {
+    double mean_a = 0.0;
+    double mean_b = 0.0;
+    for (int i = 0; i < n; ++i) {
+        mean_a += a[i];
+        mean_b += b[i];
+    }
+    mean_a /= static_cast<double>(n);
+    mean_b /= static_cast<double>(n);
+    double num = 0.0;
+    double da = 0.0;
+    double db = 0.0;
+    for (int i = 0; i < n; ++i) {
+        const double xa = a[i] - mean_a;
+        const double xb = b[i] - mean_b;
+        num += xa * xb;
+        da += xa * xa;
+        db += xb * xb;
+    }
+    return num / std::sqrt(da * db + 1e-20);
+}
+
+struct ClockSnap {
+    int64_t time_ns{0};
+    int64_t dac_frame{0};
+    int64_t written{0};
+};
+
+// Кольцо опоры. Пишет только поток воспроизведения.
+struct Reference {
+    float ring[kMask + 1U]{};
+    std::atomic<int64_t> written{0};
+    std::atomic<int64_t> acoustic{0};
+    std::atomic<int> locked{0};
+    std::atomic<uint64_t> xruns{0};
+    std::mutex snap_mu;
+    ClockSnap snap{};
+
+    void push(const float* samples, int count, int64_t dac_frame, int64_t time_ns) {
+        const int64_t base = written.load(std::memory_order_relaxed);
+        for (int i = 0; i < count; ++i) {
+            ring[static_cast<std::size_t>(base + i) & kMask] = samples[i];
+        }
+        written.store(base + count, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(snap_mu);
+        snap.time_ns = time_ns;
+        snap.dac_frame = dac_frame;
+        snap.written = base + count;
+    }
+
+    ClockSnap readSnap() {
+        std::lock_guard<std::mutex> lock(snap_mu);
+        return snap;
+    }
+
+    int64_t dacAt(int64_t time_ns) {
+        const ClockSnap s = readSnap();
+        if (s.time_ns == 0) return -1;
+        const double seconds = static_cast<double>(time_ns - s.time_ns) / 1e9;
+        return s.dac_frame + static_cast<int64_t>(std::llround(seconds * static_cast<double>(kRate)));
+    }
+
+    bool gather(int64_t src, float* dst, int count) const {
+        const int64_t have = written.load(std::memory_order_acquire);
+        if (src < 0 || count <= 0) return false;
+        if (src + count > have) return false;
+        if (have - src > static_cast<int64_t>(kMask)) return false;
+        for (int i = 0; i < count; ++i) {
+            dst[i] = ring[static_cast<std::size_t>(src + i) & kMask];
+        }
+        return true;
+    }
+};
+
+struct EchoBank {
+    std::complex<double> W[kChannels][kFft]{};
+    double Px[kFft]{};
+    float xprev[kTail]{};
+    int worse[kChannels]{};
+
+    void process(const float mic[][kHop], const float* ref, float out[][kHop], bool adapt) {
+        std::complex<double> X[kFft];
+        for (int i = 0; i < kTail; ++i) X[i] = std::complex<double>(xprev[i], 0.0);
+        for (int i = 0; i < kHop; ++i) X[kTail + i] = std::complex<double>(ref[i], 0.0);
+        std::copy(ref, ref + kHop, xprev);
+        fft(X, kFft, false);
+
+        const double ref_energy = energy(ref, kHop);
+        const bool ref_active = ref_energy > static_cast<double>(kHop) * 1e-8;
+        double peak = 0.0;
+        for (int k = 0; k < kFft; ++k) {
+            const double p = std::norm(X[k]);
+            Px[k] = 0.9 * Px[k] + 0.1 * p;
+            peak = std::max(peak, Px[k]);
+        }
+        const double gate = std::max(1e-3 * peak, 1e-6);
+
+        for (int ch = 0; ch < static_cast<int>(kChannels); ++ch) {
+            std::complex<double> Y[kFft];
+            for (int k = 0; k < kFft; ++k) Y[k] = W[ch][k] * X[k];
+            fft(Y, kFft, true);
+            float echo[kHop];
+            float residual[kHop];
+            for (int i = 0; i < kHop; ++i) {
+                echo[i] = static_cast<float>(Y[kTail + i].real());
+                residual[i] = mic[ch][i] - echo[i];
+            }
+            const double mic_e = energy(mic[ch], kHop);
+            const double res_e = energy(residual, kHop);
+            const bool blew = mic_e > 1e-10 && res_e > mic_e * 1.05;
+            if (blew) {
+                std::copy(mic[ch], mic[ch] + kHop, out[ch]);
+                worse[ch] += 1;
+                if (worse[ch] >= 3) {
+                    for (int k = 0; k < kFft; ++k) W[ch][k] *= 0.5;
+                    worse[ch] = 0;
+                }
+                continue;
+            }
+            worse[ch] = 0;
+            std::copy(residual, residual + kHop, out[ch]);
+            if (!adapt || !ref_active) continue;
+
+            std::complex<double> E[kFft];
+            for (int i = 0; i < kTail; ++i) E[i] = std::complex<double>(0.0, 0.0);
+            for (int i = 0; i < kHop; ++i) E[kTail + i] = std::complex<double>(residual[i], 0.0);
+            fft(E, kFft, false);
+            for (int k = 0; k < kFft; ++k) {
+                if (Px[k] < gate) {
+                    E[k] = std::complex<double>(0.0, 0.0);
+                } else {
+                    E[k] = (kMu * std::conj(X[k]) * E[k]) / Px[k];
+                }
+            }
+            fft(E, kFft, true);
+            for (int i = kTail; i < kFft; ++i) E[i] = std::complex<double>(0.0, 0.0);
+            fft(E, kFft, false);
+            for (int k = 0; k < kFft; ++k) W[ch][k] += E[k];
+        }
+    }
+};
+
+struct CapBlock {
+    int64_t index{0};
+    int64_t time_ns{0};
+    int32_t samples[kPeriod * kChannels]{};
+};
+
+bool writeWavHeader(std::ofstream& out, uint32_t channels, uint32_t data_bytes) {
+    const uint16_t bits = 32;
+    const uint32_t rate = kRate;
+    const uint32_t byte_rate = rate * channels * 4U;
+    const uint16_t align = static_cast<uint16_t>(channels * 4U);
+    const uint32_t riff = 36U + data_bytes;
+    const uint32_t fmt = 16;
+    const uint16_t pcm = 1;
+    out.seekp(0);
+    out.write("RIFF", 4);
+    out.write(reinterpret_cast<const char*>(&riff), 4);
+    out.write("WAVE", 4);
+    out.write("fmt ", 4);
+    out.write(reinterpret_cast<const char*>(&fmt), 4);
+    out.write(reinterpret_cast<const char*>(&pcm), 2);
+    out.write(reinterpret_cast<const char*>(&channels), 2);
+    out.write(reinterpret_cast<const char*>(&rate), 4);
+    out.write(reinterpret_cast<const char*>(&byte_rate), 4);
+    out.write(reinterpret_cast<const char*>(&align), 2);
+    out.write(reinterpret_cast<const char*>(&bits), 2);
+    out.write("data", 4);
+    out.write(reinterpret_cast<const char*>(&data_bytes), 4);
+    return static_cast<bool>(out);
+}
+
+int32_t clampS32(float value) {
+    const double scaled = static_cast<double>(value) * 2147483648.0;
+    if (scaled >= 2147483647.0) return 2147483647;
+    if (scaled <= -2147483648.0) return static_cast<int32_t>(-2147483647 - 1);
+    return static_cast<int32_t>(std::llround(scaled));
+}
+
+bool configureCapture(snd_pcm_t* pcm) {
+    snd_pcm_hw_params_t* hw = nullptr;
+    snd_pcm_hw_params_alloca(&hw);
+    if (snd_pcm_hw_params_any(pcm, hw) < 0) return false;
+    if (snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED) < 0) return false;
+    if (snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S32_LE) < 0) return false;
+    if (snd_pcm_hw_params_set_channels(pcm, hw, kChannels) < 0) return false;
+    unsigned rate = kRate;
+    int dir = 0;
+    if (snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, &dir) < 0 || rate != kRate) return false;
+    snd_pcm_uframes_t period = static_cast<snd_pcm_uframes_t>(kPeriod);
+    dir = 0;
+    if (snd_pcm_hw_params_set_period_size_near(pcm, hw, &period, &dir) < 0) return false;
+    snd_pcm_uframes_t buffer = period * 4U;
+    if (snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buffer) < 0) return false;
+    if (snd_pcm_hw_params(pcm, hw) < 0) return false;
+    std::cout << "capture period " << period << " buffer " << buffer << '\n';
+    return snd_pcm_prepare(pcm) >= 0;
+}
+
+bool configurePlayback(snd_pcm_t* pcm) {
+    snd_pcm_hw_params_t* hw = nullptr;
+    snd_pcm_hw_params_alloca(&hw);
+    if (snd_pcm_hw_params_any(pcm, hw) < 0) return false;
+    if (snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED) < 0) return false;
+    if (snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S16_LE) < 0) return false;
+    if (snd_pcm_hw_params_set_channels(pcm, hw, 1) < 0) return false;
+    unsigned rate = kRate;
+    int dir = 0;
+    if (snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, &dir) < 0 || rate != kRate) return false;
+    snd_pcm_uframes_t period = static_cast<snd_pcm_uframes_t>(kPeriod);
+    dir = 0;
+    if (snd_pcm_hw_params_set_period_size_near(pcm, hw, &period, &dir) < 0) return false;
+    snd_pcm_uframes_t buffer = period * 8U;
+    if (snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buffer) < 0) return false;
+    if (snd_pcm_hw_params(pcm, hw) < 0) return false;
+    snd_pcm_sw_params_t* sw = nullptr;
+    snd_pcm_sw_params_alloca(&sw);
+    if (snd_pcm_sw_params_current(pcm, sw) < 0) return false;
+    if (snd_pcm_sw_params_set_start_threshold(pcm, sw, period) < 0) return false;
+    if (snd_pcm_sw_params_set_avail_min(pcm, sw, period) < 0) return false;
+    if (snd_pcm_sw_params(pcm, sw) < 0) return false;
+    std::cout << "playback period " << period << " buffer " << buffer << '\n';
+    return snd_pcm_prepare(pcm) >= 0;
+}
+
+Reference g_ref;
+std::atomic<uint64_t> g_cap_xruns{0};
+std::atomic<uint64_t> g_drops{0};
+
+void playbackThread(snd_pcm_t* pcm, const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        std::cerr << "Не открыть опору " << path << '\n';
+        g_running.store(false);
+        return;
+    }
+    int16_t pcm16[kPeriod];
+    float frame[kPeriod];
+    while (g_running.load(std::memory_order_relaxed)) {
+        in.read(reinterpret_cast<char*>(pcm16), sizeof(pcm16));
+        if (in.gcount() != static_cast<std::streamsize>(sizeof(pcm16))) {
+            in.clear();
+            in.seekg(0);
+            continue;
+        }
+        for (int i = 0; i < kPeriod; ++i) {
+            frame[i] = static_cast<float>(pcm16[i]) / 32768.0f;
+        }
+        int filled = 0;
+        while (filled < kPeriod && g_running.load(std::memory_order_relaxed)) {
+            const int rc = static_cast<int>(snd_pcm_writei(pcm, pcm16 + filled,
+                                                           static_cast<snd_pcm_uframes_t>(kPeriod - filled)));
+            if (rc == -EAGAIN || rc == 0) {
+                snd_pcm_wait(pcm, 50);
+                continue;
+            }
+            if (rc < 0) {
+                g_ref.xruns.fetch_add(1, std::memory_order_relaxed);
+                g_ref.locked.store(0, std::memory_order_relaxed);
+                if (snd_pcm_recover(pcm, rc, 1) < 0) {
+                    g_running.store(false);
+                    return;
+                }
+                filled = 0;
+                continue;
+            }
+            filled += rc;
+        }
+        if (filled != kPeriod) break;
+        snd_pcm_sframes_t delay = 0;
+        if (snd_pcm_delay(pcm, &delay) < 0 || delay < 0) {
+            g_ref.xruns.fetch_add(1, std::memory_order_relaxed);
+            g_ref.locked.store(0, std::memory_order_relaxed);
+            delay = 0;
+        }
+        const int64_t now = monotonicNs();
+        const int64_t written_after = g_ref.written.load(std::memory_order_relaxed) + kPeriod;
+        const int64_t dac = written_after - static_cast<int64_t>(delay);
+        g_ref.push(frame, kPeriod, dac, now);
+    }
+}
+
+void captureThread(snd_pcm_t* pcm, SpscRing<CapBlock, 32>& queue) {
+    int64_t index = 0;
+    int32_t raw[kPeriod * kChannels];
+    while (g_running.load(std::memory_order_relaxed)) {
+        int got = 0;
+        while (got < kPeriod && g_running.load(std::memory_order_relaxed)) {
+            const int rc = static_cast<int>(snd_pcm_readi(
+                pcm, raw + got * kChannels, static_cast<snd_pcm_uframes_t>(kPeriod - got)));
+            if (rc == -EAGAIN) {
+                snd_pcm_wait(pcm, 50);
+                continue;
+            }
+            if (rc < 0) {
+                g_cap_xruns.fetch_add(1, std::memory_order_relaxed);
+                if (snd_pcm_recover(pcm, rc, 1) < 0) {
+                    g_running.store(false);
+                    return;
+                }
+                continue;
+            }
+            got += rc;
+        }
+        if (got != kPeriod) break;
+        const int64_t end = monotonicNs();
+        CapBlock block;
+        block.index = index;
+        block.time_ns = end - static_cast<int64_t>(1000000000LL * kPeriod / kRate);
+        std::memcpy(block.samples, raw, sizeof(raw));
+        if (!queue.push(block)) g_drops.fetch_add(1, std::memory_order_relaxed);
+        index += kPeriod;
+    }
+}
+
+struct Hist {
+    std::vector<float> sum;
+    int64_t index0{0};
+    int64_t time0{0};
+    bool armed{false};
+
+    void append(const CapBlock& block) {
+        if (!armed) {
+            index0 = block.index;
+            time0 = block.time_ns;
+            armed = true;
+        }
+        for (int i = 0; i < kPeriod; ++i) {
+            double mixed = 0.0;
+            for (int ch = 0; ch < static_cast<int>(kChannels); ++ch) {
+                mixed += static_cast<double>(block.samples[i * kChannels + ch]) / 2147483648.0;
+            }
+            sum.push_back(static_cast<float>(mixed / static_cast<double>(kChannels)));
+        }
+        const int keep = kRate;
+        if (static_cast<int>(sum.size()) > keep) {
+            const int drop = static_cast<int>(sum.size()) - keep;
+            sum.erase(sum.begin(), sum.begin() + drop);
+            index0 += drop;
+            time0 += static_cast<int64_t>(drop) * 1000000000LL / kRate;
+        }
+    }
+};
+
+bool loadAligned(Reference& ref, int64_t dac0, int64_t lag, float* dst, int count) {
+    return ref.gather(dac0 - lag, dst, count);
+}
+
+// Пик корреляции опоры и суммы микрофонов. lag — насколько опора раньше микрофона
+// сверх того, что уже сказал snd_pcm_delay.
+bool searchLag(Reference& ref, const Hist& hist, int64_t from, int64_t to, int step,
+               int window, int64_t& lag_out, double& corr_out) {
+    if (static_cast<int>(hist.sum.size()) < window) return false;
+    const int start = static_cast<int>(hist.sum.size()) - window;
+    const int64_t cap_time = hist.time0 + static_cast<int64_t>(start) * 1000000000LL / kRate;
+    const int64_t dac0 = ref.dacAt(cap_time);
+    if (dac0 < 0) return false;
+    const float* mic = hist.sum.data() + start;
+    std::vector<float> probe(static_cast<std::size_t>(window));
+    double best = 0.0;
+    int64_t best_lag = from;
+    bool any = false;
+    for (int64_t lag = from; lag <= to; lag += step) {
+        if (!loadAligned(ref, dac0, lag, probe.data(), window)) continue;
+        const double coef = correlation(mic, probe.data(), window);
+        if (!any || std::fabs(coef) > std::fabs(best)) {
+            best = coef;
+            best_lag = lag;
+            any = true;
+        }
+    }
+    if (!any) return false;
+    const int64_t fine_from = std::max(from, best_lag - step);
+    const int64_t fine_to = std::min(to, best_lag + step);
+    for (int64_t lag = fine_from; lag <= fine_to; ++lag) {
+        if (!loadAligned(ref, dac0, lag, probe.data(), window)) continue;
+        const double coef = correlation(mic, probe.data(), window);
+        if (std::fabs(coef) > std::fabs(best)) {
+            best = coef;
+            best_lag = lag;
+        }
+    }
+    lag_out = best_lag;
+    corr_out = best;
+    return true;
+}
+
+void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir) {
+    std::ofstream mic_wav(out_dir + "/mic.wav", std::ios::binary | std::ios::trunc);
+    std::ofstream out_wav(out_dir + "/residual.wav", std::ios::binary | std::ios::trunc);
+    std::ofstream ref_out(out_dir + "/aligned_ref.s16", std::ios::binary | std::ios::trunc);
+    std::ofstream sync(out_dir + "/sync.csv", std::ios::out | std::ios::trunc);
+    if (!mic_wav || !out_wav || !ref_out || !sync) {
+        std::cerr << "Не открыть каталог результата\n";
+        g_running.store(false);
+        return;
+    }
+    writeWavHeader(mic_wav, kChannels, 0);
+    writeWavHeader(out_wav, kChannels, 0);
+    sync << "t_s,locked,acoustic,alsa_delay,corr,erle0,erle1,erle2,erle3,play_xrun,cap_xrun,drops\n";
+    sync << std::fixed << std::setprecision(3);
+
+    EchoBank bank;
+    Hist hist;
+    float pending_mic[kChannels][kHop * 4]{};
+    float pending_ref[kHop * 4]{};
+    int pending = 0;
+    int64_t pending_index = 0;
+    int64_t pending_time = 0;
+    bool pending_valid = false;
+    uint32_t mic_bytes = 0;
+    uint32_t out_bytes = 0;
+    double sec_mic[kChannels]{};
+    double sec_out[kChannels]{};
+    int sec_samples = 0;
+    int since_track = 0;
+    int weak_tracks = 0;
+    double last_corr = 0.0;
+    int64_t processed = 0;
+
+    auto flush_hop = [&](const float hop_mic[][kHop], const float* hop_ref, bool aligned) {
+        float residual[kChannels][kHop];
+        const bool locked = g_ref.locked.load(std::memory_order_relaxed) != 0;
+        if (locked && aligned) {
+            bank.process(hop_mic, hop_ref, residual, true);
+        } else {
+            for (int ch = 0; ch < static_cast<int>(kChannels); ++ch) {
+                std::copy(hop_mic[ch], hop_mic[ch] + kHop, residual[ch]);
+            }
+        }
+        int32_t interleaved[kHop * kChannels];
+        int32_t raw_mic[kHop * kChannels];
+        int16_t ref16[kHop];
+        for (int i = 0; i < kHop; ++i) {
+            const double scaled = static_cast<double>(hop_ref[i]) * 32767.0;
+            ref16[i] = static_cast<int16_t>(std::max(-32768.0, std::min(32767.0, std::round(scaled))));
+            for (int ch = 0; ch < static_cast<int>(kChannels); ++ch) {
+                raw_mic[i * kChannels + ch] = clampS32(hop_mic[ch][i]);
+                interleaved[i * kChannels + ch] = clampS32(residual[ch][i]);
+                sec_mic[ch] += static_cast<double>(hop_mic[ch][i]) * hop_mic[ch][i];
+                sec_out[ch] += static_cast<double>(residual[ch][i]) * residual[ch][i];
+            }
+        }
+        mic_wav.write(reinterpret_cast<const char*>(raw_mic), sizeof(raw_mic));
+        out_wav.write(reinterpret_cast<const char*>(interleaved), sizeof(interleaved));
+        ref_out.write(reinterpret_cast<const char*>(ref16), sizeof(ref16));
+        mic_bytes += sizeof(raw_mic);
+        out_bytes += sizeof(interleaved);
+        sec_samples += kHop;
+        processed += kHop;
+        if (sec_samples >= static_cast<int>(kRate)) {
+            const ClockSnap s = g_ref.readSnap();
+            const int64_t alsa_delay = s.written - s.dac_frame;
+            sync << (static_cast<double>(processed) / kRate) << ','
+                 << g_ref.locked.load() << ','
+                 << g_ref.acoustic.load() << ','
+                 << alsa_delay << ','
+                 << last_corr;
+            for (int ch = 0; ch < static_cast<int>(kChannels); ++ch) {
+                const double erle = (sec_out[ch] > 1e-18 && sec_mic[ch] > 1e-18)
+                    ? 10.0 * std::log10(sec_mic[ch] / sec_out[ch]) : 0.0;
+                sync << ',' << erle;
+                sec_mic[ch] = 0.0;
+                sec_out[ch] = 0.0;
+            }
+            sync << ',' << g_ref.xruns.load() << ',' << g_cap_xruns.load() << ','
+                 << g_drops.load() << '\n';
+            sync.flush();
+            sec_samples = 0;
+        }
+    };
+
+    CapBlock block{};
+    while (g_running.load(std::memory_order_relaxed) || true) {
+        if (!queue.pop(block)) {
+            if (!g_running.load(std::memory_order_relaxed)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            continue;
+        }
+        if (pending_valid && block.index != pending_index + pending) {
+            pending = 0;
+            pending_valid = false;
+            hist = Hist{};
+        }
+        hist.append(block);
+        for (int i = 0; i < kPeriod; ++i) {
+            if (!pending_valid) {
+                pending_index = block.index + i;
+                pending_time = block.time_ns + static_cast<int64_t>(i) * 1000000000LL / kRate;
+                pending_valid = true;
+            }
+            for (int ch = 0; ch < static_cast<int>(kChannels); ++ch) {
+                pending_mic[ch][pending] = static_cast<float>(
+                    static_cast<double>(block.samples[i * kChannels + ch]) / 2147483648.0);
+            }
+            pending += 1;
+            if (pending == kHop) {
+                float hop_mic[kChannels][kHop];
+                for (int ch = 0; ch < static_cast<int>(kChannels); ++ch) {
+                    std::copy(pending_mic[ch], pending_mic[ch] + kHop, hop_mic[ch]);
+                }
+                const int64_t dac_hop = g_ref.dacAt(pending_time);
+                const int64_t lag_hop = g_ref.acoustic.load(std::memory_order_relaxed);
+                const bool aligned = dac_hop >= 0 &&
+                    g_ref.gather(dac_hop - lag_hop, pending_ref, kHop);
+                if (!aligned) std::fill(pending_ref, pending_ref + kHop, 0.0f);
+                flush_hop(hop_mic, pending_ref, aligned);
+                pending_index += kHop;
+                pending_time += static_cast<int64_t>(kHop) * 1000000000LL / kRate;
+                pending = 0;
+                since_track += 1;
+            }
+        }
+
+        if (since_track < 20) continue;
+        since_track = 0;
+        int64_t lag = 0;
+        double coef = 0.0;
+        const bool was_locked = g_ref.locked.load(std::memory_order_relaxed) != 0;
+        bool found = false;
+        if (!was_locked) {
+            found = searchLag(g_ref, hist, -480, 72000, 48, 12000, lag, coef);
+            if (found && std::fabs(coef) >= 0.40) {
+                g_ref.acoustic.store(lag, std::memory_order_relaxed);
+                g_ref.locked.store(1, std::memory_order_relaxed);
+                std::cout << "lock acoustic_samples=" << lag
+                          << " corr=" << coef << '\n';
+            }
+        } else {
+            const int64_t current = g_ref.acoustic.load(std::memory_order_relaxed);
+            found = searchLag(g_ref, hist, current - 400, current + 400, 4, 4800, lag, coef);
+            if (found && std::fabs(coef) >= 0.30) {
+                weak_tracks = 0;
+                if (lag > current + 2) g_ref.acoustic.store(current + 1, std::memory_order_relaxed);
+                else if (lag < current - 2) g_ref.acoustic.store(current - 1, std::memory_order_relaxed);
+            } else if (found && std::fabs(coef) < 0.15) {
+                weak_tracks += 1;
+                if (weak_tracks >= 10) {
+                    g_ref.locked.store(0, std::memory_order_relaxed);
+                    weak_tracks = 0;
+                    std::cout << "unlock corr=" << coef << '\n';
+                }
+            }
+        }
+        if (found) last_corr = coef;
+    }
+
+    writeWavHeader(mic_wav, kChannels, mic_bytes);
+    writeWavHeader(out_wav, kChannels, out_bytes);
+    mic_wav.flush();
+    out_wav.flush();
+    ref_out.flush();
+    sync.flush();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 6) {
+        std::cerr << "usage: aec_pipeline <capture> <playback> <ref.s16> <seconds> <out_dir>\n";
+        return 2;
+    }
+    const std::string capture_dev = argv[1];
+    const std::string play_dev = argv[2];
+    const std::string ref_path = argv[3];
+    const int seconds = std::atoi(argv[4]);
+    const std::string out_dir = argv[5];
+    if (seconds <= 0) return 2;
+
+    std::signal(SIGINT, [](int) { g_running.store(false); });
+    std::signal(SIGTERM, [](int) { g_running.store(false); });
+
+    snd_pcm_t* capture = nullptr;
+    snd_pcm_t* play = nullptr;
+    if (snd_pcm_open(&capture, capture_dev.c_str(), SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK) < 0 ||
+        !configureCapture(capture)) {
+        std::cerr << "Захват не открылся: " << capture_dev << '\n';
+        return 1;
+    }
+    if (snd_pcm_open(&play, play_dev.c_str(), SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0 ||
+        !configurePlayback(play)) {
+        std::cerr << "Воспроизведение не открылось: " << play_dev << '\n';
+        snd_pcm_close(capture);
+        return 1;
+    }
+
+    SpscRing<CapBlock, 32> queue;
+    std::thread play_thread(playbackThread, play, ref_path);
+    std::thread cap_thread(captureThread, capture, std::ref(queue));
+    std::thread dsp_thread(processThread, std::ref(queue), out_dir);
+
+    const int64_t t0 = monotonicNs();
+    while (g_running.load() && monotonicNs() - t0 < static_cast<int64_t>(seconds) * 1000000000LL) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    g_running.store(false);
+    play_thread.join();
+    cap_thread.join();
+    dsp_thread.join();
+    snd_pcm_close(play);
+    snd_pcm_close(capture);
+    std::cout << "done play_xrun=" << g_ref.xruns.load()
+              << " cap_xrun=" << g_cap_xruns.load()
+              << " drops=" << g_drops.load()
+              << " acoustic=" << g_ref.acoustic.load()
+              << " locked=" << g_ref.locked.load() << '\n';
+    return 0;
+}
