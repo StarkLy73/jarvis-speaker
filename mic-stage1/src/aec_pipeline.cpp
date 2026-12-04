@@ -8,11 +8,12 @@
 // четыре канала и ищется корреляцией. Пока пик не найден, микрофоны идут
 // наружу как есть: фильтр не вычитает наугад.
 //
-// Фильтр короткий, 512 отсчётов (10.7 мс) на канал, общая опора. Длинный хвост
-// на этом динамике не добавлял подавления, а независимый сдвиг канала сломал
-// бы разницу прихода для направления речи.
+// Фильтр — отдельный субполосный вес на каждый микрофон. Общая опора
+// сдвигается одним числом на все каналы, чтобы не стереть разницу прихода.
+// Перед вычитанием микрофон делится на PGA и цифровую громкость канала.
 
 #include "spsc_ring.hpp"
+#include "subband_aec.hpp"
 
 #include <alsa/asoundlib.h>
 
@@ -38,12 +39,8 @@ namespace {
 constexpr unsigned kRate = 48000;
 constexpr unsigned kChannels = 4;
 constexpr int kPeriod = 480;
-constexpr int kFft = 1024;
 constexpr int kHop = 512;
-constexpr int kTail = 512;
 constexpr std::size_t kMask = (1U << 18) - 1U; // 5.46 с опоры
-constexpr double kMu = 0.10;
-constexpr double kTwoPi = 6.283185307179586;
 
 std::atomic<bool> g_running{true};
 
@@ -51,40 +48,6 @@ int64_t monotonicNs() {
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
-}
-
-void fft(std::complex<double>* a, int n, bool inverse) {
-    for (int i = 1, j = 0; i < n; ++i) {
-        int bit = n >> 1;
-        for (; (j & bit) != 0; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) std::swap(a[i], a[j]);
-    }
-    for (int len = 2; len <= n; len <<= 1) {
-        const double ang = kTwoPi / static_cast<double>(len) * (inverse ? 1.0 : -1.0);
-        const std::complex<double> wlen(std::cos(ang), std::sin(ang));
-        for (int i = 0; i < n; i += len) {
-            std::complex<double> w(1.0, 0.0);
-            const int half = len >> 1;
-            for (int j = 0; j < half; ++j) {
-                const std::complex<double> u = a[i + j];
-                const std::complex<double> v = a[i + j + half] * w;
-                a[i + j] = u + v;
-                a[i + j + half] = u - v;
-                w *= wlen;
-            }
-        }
-    }
-    if (inverse) {
-        const double inv = 1.0 / static_cast<double>(n);
-        for (int i = 0; i < n; ++i) a[i] *= inv;
-    }
-}
-
-double energy(const float* p, int n) {
-    double sum = 0.0;
-    for (int i = 0; i < n; ++i) sum += static_cast<double>(p[i]) * p[i];
-    return sum;
 }
 
 double correlation(const float* a, const float* b, int n) {
@@ -161,70 +124,59 @@ struct Reference {
     }
 };
 
-struct EchoBank {
-    std::complex<double> W[kChannels][kFft]{};
-    double Px[kFft]{};
-    float xprev[kTail]{};
-    int worse[kChannels]{};
+// PGA и цифровая громкость каждого канала. Значение в сотых долях децибела.
+struct CaptureGain {
+    snd_mixer_t* mixer{nullptr};
+    snd_mixer_elem_t* pga[kChannels]{};
+    snd_mixer_elem_t* digital[kChannels]{};
+    float linear[kChannels]{1, 1, 1, 1};
+    int pga_db[kChannels]{};
 
-    void process(const float mic[][kHop], const float* ref, float out[][kHop], bool adapt) {
-        std::complex<double> X[kFft];
-        for (int i = 0; i < kTail; ++i) X[i] = std::complex<double>(xprev[i], 0.0);
-        for (int i = 0; i < kHop; ++i) X[kTail + i] = std::complex<double>(ref[i], 0.0);
-        std::copy(ref, ref + kHop, xprev);
-        fft(X, kFft, false);
-
-        const double ref_energy = energy(ref, kHop);
-        const bool ref_active = ref_energy > static_cast<double>(kHop) * 1e-8;
-        double peak = 0.0;
-        for (int k = 0; k < kFft; ++k) {
-            const double p = std::norm(X[k]);
-            Px[k] = 0.9 * Px[k] + 0.1 * p;
-            peak = std::max(peak, Px[k]);
+    bool open(const char* card) {
+        if (snd_mixer_open(&mixer, 0) < 0) return false;
+        if (snd_mixer_attach(mixer, card) < 0) return false;
+        if (snd_mixer_selem_register(mixer, nullptr, nullptr) < 0) return false;
+        if (snd_mixer_load(mixer) < 0) return false;
+        for (snd_mixer_elem_t* el = snd_mixer_first_elem(mixer); el != nullptr; el = snd_mixer_elem_next(el)) {
+            const char* name = snd_mixer_selem_get_name(el);
+            if (name == nullptr) continue;
+            for (int i = 0; i < static_cast<int>(kChannels); ++i) {
+                const std::string pga_name = "ADC" + std::to_string(i + 1) + " PGA gain";
+                const std::string dig_name = "CH" + std::to_string(i + 1) + " digital volume";
+                if (pga_name == name) pga[i] = el;
+                if (dig_name == name) digital[i] = el;
+            }
         }
-        const double gate = std::max(1e-3 * peak, 1e-6);
+        read();
+        return pga[0] != nullptr;
+    }
 
-        for (int ch = 0; ch < static_cast<int>(kChannels); ++ch) {
-            std::complex<double> Y[kFft];
-            for (int k = 0; k < kFft; ++k) Y[k] = W[ch][k] * X[k];
-            fft(Y, kFft, true);
-            float echo[kHop];
-            float residual[kHop];
-            for (int i = 0; i < kHop; ++i) {
-                echo[i] = static_cast<float>(Y[kTail + i].real());
-                residual[i] = mic[ch][i] - echo[i];
-            }
-            const double mic_e = energy(mic[ch], kHop);
-            const double res_e = energy(residual, kHop);
-            const bool blew = mic_e > 1e-10 && res_e > mic_e * 1.05;
-            if (blew) {
-                std::copy(mic[ch], mic[ch] + kHop, out[ch]);
-                worse[ch] += 1;
-                if (worse[ch] >= 3) {
-                    for (int k = 0; k < kFft; ++k) W[ch][k] *= 0.5;
-                    worse[ch] = 0;
-                }
-                continue;
-            }
-            worse[ch] = 0;
-            std::copy(residual, residual + kHop, out[ch]);
-            if (!adapt || !ref_active) continue;
+    static double dbOf(snd_mixer_elem_t* el) {
+        if (el == nullptr) return 0.0;
+        long db = 0;
+        if (snd_mixer_selem_get_playback_dB(el, SND_MIXER_SCHN_MONO, &db) == 0) {
+            return static_cast<double>(db) / 100.0;
+        }
+        if (snd_mixer_selem_get_capture_dB(el, SND_MIXER_SCHN_MONO, &db) == 0) {
+            return static_cast<double>(db) / 100.0;
+        }
+        long value = 0;
+        if (snd_mixer_selem_get_playback_volume(el, SND_MIXER_SCHN_MONO, &value) == 0) {
+            return static_cast<double>(value);
+        }
+        if (snd_mixer_selem_get_capture_volume(el, SND_MIXER_SCHN_MONO, &value) == 0) {
+            return static_cast<double>(value);
+        }
+        return 0.0;
+    }
 
-            std::complex<double> E[kFft];
-            for (int i = 0; i < kTail; ++i) E[i] = std::complex<double>(0.0, 0.0);
-            for (int i = 0; i < kHop; ++i) E[kTail + i] = std::complex<double>(residual[i], 0.0);
-            fft(E, kFft, false);
-            for (int k = 0; k < kFft; ++k) {
-                if (Px[k] < gate) {
-                    E[k] = std::complex<double>(0.0, 0.0);
-                } else {
-                    E[k] = (kMu * std::conj(X[k]) * E[k]) / Px[k];
-                }
-            }
-            fft(E, kFft, true);
-            for (int i = kTail; i < kFft; ++i) E[i] = std::complex<double>(0.0, 0.0);
-            fft(E, kFft, false);
-            for (int k = 0; k < kFft; ++k) W[ch][k] += E[k];
+    void read() {
+        if (mixer == nullptr) return;
+        snd_mixer_handle_events(mixer);
+        for (int i = 0; i < static_cast<int>(kChannels); ++i) {
+            const double db = dbOf(pga[i]) + dbOf(digital[i]);
+            pga_db[i] = static_cast<int>(std::lround(dbOf(pga[i])));
+            linear[i] = static_cast<float>(std::pow(10.0, db / 20.0));
         }
     }
 };
@@ -490,7 +442,14 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir) {
     sync << "t_s,locked,acoustic,alsa_delay,corr,erle0,erle1,erle2,erle3,play_xrun,cap_xrun,drops\n";
     sync << std::fixed << std::setprecision(3);
 
-    EchoBank bank;
+    jarvis::SubbandAec bank;
+    CaptureGain capture_gain;
+    capture_gain.open("hw:1");
+    std::cout << "pga_db";
+    for (unsigned ch = 0; ch < kChannels; ++ch) std::cout << ' ' << capture_gain.pga_db[ch];
+    std::cout << " linear";
+    for (unsigned ch = 0; ch < kChannels; ++ch) std::cout << ' ' << capture_gain.linear[ch];
+    std::cout << '\n';
     Hist hist;
     float pending_mic[kChannels][kHop * 4]{};
     float pending_ref[kHop * 4]{};
@@ -505,17 +464,40 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir) {
     int sec_samples = 0;
     int since_track = 0;
     int weak_tracks = 0;
+    int relock_done = 0;
     double last_corr = 0.0;
     int64_t processed = 0;
 
     auto flush_hop = [&](const float hop_mic[][kHop], const float* hop_ref, bool aligned) {
         float residual[kChannels][kHop];
+        float aligned_mic[kChannels][kHop];
         const bool locked = g_ref.locked.load(std::memory_order_relaxed) != 0;
+        capture_gain.read();
         if (locked && aligned) {
-            bank.process(hop_mic, hop_ref, residual, true);
+            for (int part = 0; part < 2; ++part) {
+                float mic_hop[kChannels][jarvis::SubbandAec::kHop];
+                float ref_hop[jarvis::SubbandAec::kHop];
+                float out_mic[kChannels][jarvis::SubbandAec::kHop];
+                float out_res[kChannels][jarvis::SubbandAec::kHop];
+                for (int i = 0; i < jarvis::SubbandAec::kHop; ++i) {
+                    ref_hop[i] = hop_ref[part * jarvis::SubbandAec::kHop + i];
+                    for (unsigned ch = 0; ch < kChannels; ++ch) {
+                        mic_hop[ch][i] = hop_mic[ch][part * jarvis::SubbandAec::kHop + i];
+                    }
+                }
+                const bool ready = bank.push(mic_hop, ref_hop, capture_gain.linear, out_mic, out_res);
+                for (int i = 0; i < jarvis::SubbandAec::kHop; ++i) {
+                    for (unsigned ch = 0; ch < kChannels; ++ch) {
+                        const int at = part * jarvis::SubbandAec::kHop + i;
+                        aligned_mic[ch][at] = ready ? out_mic[ch][i] : hop_mic[ch][at];
+                        residual[ch][at] = ready ? out_res[ch][i] : hop_mic[ch][at];
+                    }
+                }
+            }
         } else {
-            for (int ch = 0; ch < static_cast<int>(kChannels); ++ch) {
+            for (unsigned ch = 0; ch < kChannels; ++ch) {
                 std::copy(hop_mic[ch], hop_mic[ch] + kHop, residual[ch]);
+                std::copy(hop_mic[ch], hop_mic[ch] + kHop, aligned_mic[ch]);
             }
         }
         int32_t interleaved[kHop * kChannels];
@@ -525,9 +507,9 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir) {
             const double scaled = static_cast<double>(hop_ref[i]) * 32767.0;
             ref16[i] = static_cast<int16_t>(std::max(-32768.0, std::min(32767.0, std::round(scaled))));
             for (int ch = 0; ch < static_cast<int>(kChannels); ++ch) {
-                raw_mic[i * kChannels + ch] = clampS32(hop_mic[ch][i]);
+                raw_mic[i * kChannels + ch] = clampS32(aligned_mic[ch][i]);
                 interleaved[i * kChannels + ch] = clampS32(residual[ch][i]);
-                sec_mic[ch] += static_cast<double>(hop_mic[ch][i]) * hop_mic[ch][i];
+                sec_mic[ch] += static_cast<double>(aligned_mic[ch][i]) * aligned_mic[ch][i];
                 sec_out[ch] += static_cast<double>(residual[ch][i]) * residual[ch][i];
             }
         }
@@ -609,28 +591,49 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir) {
         const bool was_locked = g_ref.locked.load(std::memory_order_relaxed) != 0;
         bool found = false;
         if (!was_locked) {
-            found = searchLag(g_ref, hist, -480, 72000, 48, 12000, lag, coef);
+            // Остаток после snd_pcm_delay — это ЦАП и воздух, десятки миллисекунд,
+            // не сотни. Шаг в один отсчёт, иначе острый пик прямого пути пропускается.
+            found = searchLag(g_ref, hist, 0, 2500, 1, 16000, lag, coef);
             if (found && std::fabs(coef) >= 0.40) {
                 g_ref.acoustic.store(lag, std::memory_order_relaxed);
                 g_ref.locked.store(1, std::memory_order_relaxed);
+                bank.reset();
                 std::cout << "lock acoustic_samples=" << lag
                           << " corr=" << coef << '\n';
             }
         } else {
             const int64_t current = g_ref.acoustic.load(std::memory_order_relaxed);
-            found = searchLag(g_ref, hist, current - 400, current + 400, 4, 4800, lag, coef);
-            if (found && std::fabs(coef) >= 0.30) {
-                weak_tracks = 0;
-                if (lag > current + 2) g_ref.acoustic.store(current + 1, std::memory_order_relaxed);
-                else if (lag < current - 2) g_ref.acoustic.store(current - 1, std::memory_order_relaxed);
-            } else if (found && std::fabs(coef) < 0.15) {
-                weak_tracks += 1;
-                if (weak_tracks >= 10) {
-                    g_ref.locked.store(0, std::memory_order_relaxed);
-                    weak_tracks = 0;
-                    std::cout << "unlock corr=" << coef << '\n';
+            int64_t here = current;
+            double corr_here = 0.0;
+            searchLag(g_ref, hist, current, current, 1, 24000, here, corr_here);
+            // Один раз, когда уже есть секунда звука, проверить, не сел ли
+            // первый захват на боковой пик. Дальше задержка только ползёт.
+            if (relock_done == 0 && processed > static_cast<int64_t>(kRate) * 2) {
+                relock_done = 1;
+                found = searchLag(g_ref, hist, 200, 1600, 1, 24000, lag, coef);
+                if (found && std::fabs(coef) >= 0.80 &&
+                    std::fabs(coef) > std::fabs(corr_here) + 0.02 &&
+                    std::llabs(lag - current) > 20) {
+                    g_ref.acoustic.store(lag, std::memory_order_relaxed);
+                    bank.reset();
+                    std::cout << "relock acoustic_samples=" << lag
+                              << " corr=" << coef << '\n';
                 }
             }
+            const int64_t now_lag = g_ref.acoustic.load(std::memory_order_relaxed);
+            found = searchLag(g_ref, hist, now_lag - 4, now_lag + 4, 1, 12000, lag, coef);
+            if (found && std::fabs(coef) >= 0.50) {
+                weak_tracks = 0;
+                const int64_t now = g_ref.acoustic.load(std::memory_order_relaxed);
+                if (lag > now) g_ref.acoustic.store(now + 1, std::memory_order_relaxed);
+                else if (lag < now) g_ref.acoustic.store(now - 1, std::memory_order_relaxed);
+            }
+            if (found && std::fabs(coef) < 0.15) {
+                weak_tracks += 1;
+            } else {
+                weak_tracks = 0;
+            }
+            (void)weak_tracks;
         }
         if (found) last_corr = coef;
     }

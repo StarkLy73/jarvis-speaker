@@ -1,0 +1,31 @@
+capture period 480 buffer 1920
+playback period 512 buffer 4096
+pga_db 24 24 24 24 linear 17.2783 17.2783 17.2783 17.2783
+t=1.00267 voiced=0/94 az=0 conf=0 adapt=0 steer_ms=52
+t=2.00533 voiced=0/94 az=0 conf=0 adapt=0 steer_ms=52
+t=3.008 voiced=0/94 az=0 conf=0 adapt=0 steer_ms=53
+t=4.01067 voiced=0/94 az=0 conf=0 adapt=0 steer_ms=53
+t=5.01333 voiced=0/94 az=0 conf=0 adapt=0 steer_ms=71
+t=6.016 voiced=0/94 az=0 conf=0 adapt=0 steer_ms=117
+t=7.01867 voiced=0/94 az=0 conf=0 adapt=0 steer_ms=119
+t=8.02133 voiced=43/94 az=64.4364 conf=0.719346 adapt=0 steer_ms=99
+t=9.024 voiced=94/94 az=68.0722 conf=0.655732 adapt=0 steer_ms=94
+t=10.0267 voiced=94/94 az=67.5637 conf=0.569631 adapt=0 steer_ms=85
+t=11.0293 voiced=94/94 az=62.0699 conf=0.609742 adapt=0 steer_ms=92
+t=12.032 voiced=94/94 az=73.9261 conf=0.423417 adapt=0 steer_ms=89
+t=13.0347 voiced=94/94 az=58.769 conf=0.664889 adapt=0 steer_ms=86
+t=14.0373 voiced=94/94 az=75.7212 conf=0.426773 adapt=0 steer_ms=92
+t=15.04 voiced=94/94 az=71.2723 conf=0.465464 adapt=0 steer_ms=87
+t=16.0427 voiced=94/94 az=67.5401 conf=0.688286 adapt=0 steer_ms=94
+t=17.0453 voiced=94/94 az=70.3857 conf=0.518724 adapt=0 steer_ms=87
+t=18.048 voiced=94/94 az=76.1317 conf=0.887521 adapt=0 steer_ms=91
+t=19.0507 voiced=94/94 az=71.0801 conf=0.624816 adapt=0 steer_ms=92
+t=20.0533 voiced=94/94 az=71.3631 conf=0.657185 adapt=0 steer_ms=85
+t=21.056 voiced=94/94 az=70.2062 conf=0.525857 adapt=0 steer_ms=93
+t=22.0587 voiced=94/94 az=65.5534 conf=0.865102 adapt=0 steer_ms=87
+t=23.0613 voiced=94/94 az=63.5834 conf=0.968658 adapt=0 steer_ms=90
+t=24.064 voiced=94/94 az=71.6821 conf=0.509276 adapt=0 steer_ms=92
+t=25.0667 voiced=94/94 az=71.5902 conf=0.645951 adapt=0 steer_ms=89
+t=26.0693 voiced=94/94 az=72.4016 conf=0.771673 adapt=0 steer_ms=93
+t=27.072 voiced=94/94 az=71.2366 conf=0.538547 adapt=0 steer_ms=87
+done play_xrun=0 cap_xrun=0 drops=0 acoustic=0 locked=0
