@@ -31,6 +31,48 @@ except ImportError:
     _np = None
 
 
+def _ease(src: float, dst: float, p: float) -> float:
+    """Косинус от src к dst. p = 0 и p = 1 без скачка наклона."""
+    k = 0.5 * (1.0 - math.cos(math.pi * min(1.0, max(0.0, p))))
+    return src + (dst - src) * k
+
+
+def gain_ramp(data: bytes, src: float, dst: float, p0: float, p1: float,
+              width: int, channels: int) -> bytes:
+    """Множитель по кадрам: косинус от p0 к p1 между src и dst."""
+    frame = width * max(1, channels)
+    n = len(data) // frame
+    if n <= 0:
+        return b""
+    data = data[:n * frame]
+    if src <= 0.0 and dst <= 0.0 and p1 >= 1.0 and p0 >= 1.0:
+        return bytes(n * frame)
+    if _np is not None:
+        dt = "<i2" if width == 2 else "<i4"
+        info = _np.iinfo(_np.int16 if width == 2 else _np.int32)
+        x = _np.frombuffer(data, dtype=dt).reshape(n, channels).astype(_np.float64)
+        p = _np.linspace(p0, p1, n, endpoint=False)
+        k = 0.5 * (1.0 - _np.cos(_np.pi * _np.clip(p, 0.0, 1.0)))
+        g = src + (dst - src) * k
+        y = _np.clip(_np.rint(x * g[:, None]), info.min, info.max).astype(dt)
+        return y.tobytes()
+    import array
+    a = array.array("h" if width == 2 else "i", data)
+    if sys.byteorder != "little":
+        a.byteswap()
+    lo, hi = (-32768, 32767) if width == 2 else (-2147483648, 2147483647)
+    for i in range(0, len(a), channels):
+        frame_i = i // channels
+        p = p0 + (p1 - p0) * frame_i / n
+        g = _ease(src, dst, p)
+        for c in range(channels):
+            y = int(round(a[i + c] * g))
+            a[i + c] = hi if y > hi else (lo if y < lo else y)
+    if sys.byteorder != "little":
+        a.byteswap()
+    return a.tobytes()
+
+
 def fade_out(data: bytes, width: int, channels: int) -> bytes:
     """Плавное затухание до тишины по всей длине куска (косинус: без щелчка в конце)."""
     frame = width * channels
@@ -93,6 +135,11 @@ class _Stream:
         self.hold = threading.Event()
         self.hold.set()
         self.ratio = 1.0                 # >1 — играть чуть медленнее (колонка впереди остальных)
+        self.env = 1.0                   # текущий множитель приглушения музыки
+        self.env_from = 1.0
+        self.env_to = 1.0
+        self.env_dur = 0.0               # секунды плавного перехода; 0 — держим env
+        self.env_pos = 0.0
         self.rx = 0                       # байт пришло
         self.wr = 0                       # байт отдано в aplay
         self.in_wr = 0                    # байт песни, уже отданные в aplay (до растяжения)
@@ -261,12 +308,58 @@ class AudioOut:
             self._all = [x for x in self._all if not x.done.is_set()] + [s]
         threading.Thread(target=self._run, args=(s,), daemon=True, name="audio-out").start()
 
-    def _scale(self, chunk: bytes, extra_db: float, width: int = 2) -> bytes:
-        if not self.gain_fn:
+    def fade_gain(self, target: float, seconds: float, stream_id: str = "", start=None) -> None:
+        """Плавно вести множитель потока к target за seconds. start задаёт начало, если оно не текущее."""
+        target = 0.0 if target < 0.0 else (1.0 if target > 1.0 else float(target))
+        seconds = max(0.0, float(seconds))
+        with self._lock:
+            s = self._cur if not stream_id else self._find(stream_id)
+            if s is None:
+                return
+            if start is not None:
+                s.env = 0.0 if start < 0.0 else (1.0 if start > 1.0 else float(start))
+            if seconds <= 0.0:
+                s.env = s.env_from = s.env_to = target
+                s.env_dur = 0.0
+                s.env_pos = 0.0
+                return
+            s.env_from = s.env
+            s.env_to = target
+            s.env_dur = seconds
+            s.env_pos = 0.0
+
+    def _take_env(self, stream: _Stream, dur: float):
+        """Концы куска на кривой приглушения: (src, dst, p0, p1)."""
+        with self._lock:
+            src, dst = stream.env_from, stream.env_to
+            if stream.env_dur <= 0.0 or dur <= 0.0:
+                g = stream.env
+                return g, g, 1.0, 1.0
+            p0 = min(1.0, stream.env_pos / stream.env_dur)
+            stream.env_pos += dur
+            p1 = min(1.0, stream.env_pos / stream.env_dur)
+            stream.env = _ease(src, dst, p1)
+            if p1 >= 1.0:
+                stream.env = dst
+                stream.env_dur = 0.0
+                stream.env_pos = 0.0
+            return src, dst, p0, p1
+
+    def _scale(self, chunk: bytes, extra_db: float, width: int = 2, stream: _Stream = None) -> bytes:
+        base = 1.0
+        if self.gain_fn:
+            base = self.gain_fn(extra_db + self.duck_db)
+            self.last_gain = base
+        if stream is None:
+            return chunk if base == 1.0 else apply_gain(chunk, base, width)
+        dur = len(chunk) / stream.bps if stream.bps else 0.0
+        src, dst, p0, p1 = self._take_env(stream, dur)
+        if base == 1.0 and src == 1.0 and dst == 1.0:
             return chunk
-        g = self.gain_fn(extra_db + self.duck_db)
-        self.last_gain = g
-        return apply_gain(chunk, g, width)
+        if abs((dst - src) * (p1 - p0)) < 1e-6:
+            g = base * _ease(src, dst, p1)
+            return chunk if abs(g - 1.0) < 1e-6 else apply_gain(chunk, g, width)
+        return gain_ramp(chunk, base * src, base * dst, p0, p1, width, stream.ch)
 
     def write(self, data: bytes) -> None:
         s = self._cur
@@ -385,7 +478,7 @@ class AudioOut:
                     cut = len(item) - len(item) % s.frame
                     item, carry = item[:cut], item[cut:]
                     if item:
-                        pending.append(self._scale(item, s.extra_db, s.width))
+                        pending.append(self._scale(item, s.extra_db, s.width, s))
                         size += len(item)
                 if proc is None and pending and (self.simulate or size >= prebuf or ended):
                     deadline = time.monotonic() + 2.0
@@ -453,7 +546,7 @@ class AudioOut:
                 break
             if item is None or item is FADE:
                 continue
-            buf += self._scale(item[:len(item) - len(item) % s.frame], s.extra_db, s.width)
+            buf += self._scale(item[:len(item) - len(item) % s.frame], s.extra_db, s.width, s)
         tail = fade_out(buf[:need], s.width, s.ch)
         if not tail:
             return

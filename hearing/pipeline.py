@@ -168,7 +168,9 @@ class Hearing:
 
         Колонка молчит — этот тракт, 48 кГц, без эха.
         Из колонки идёт звук — четыре канала на 16 кГц, затем эхо, затем направление.
-        Уже начатая фраза доигрывает в том режиме, в котором началась.
+        Проверка и уточнение доигрывают в том тракте, где начались.
+        Когда слово уже принято и динамик замолчал, слежение переходит на 48 кГц
+        и дальше двигает луч за человеком.
         """
         x = self._float(mics)
         if x.ndim != 2 or x.shape[1] != self.channels or len(x) == 0:
@@ -176,9 +178,38 @@ class Hearing:
         want = bool(playing) or ref is not None
         if self.mode == "listen" and want != self._echo:
             self._switch(want)
+        elif self.mode == "track" and self._echo and not want:
+            self._hear_quiet()
         if self._echo:
             return self._push_echo(x, ref)
         return self._push_quiet(x)
+
+    def _hear_quiet(self) -> None:
+        """Слово уже держит направление. Музыки нет — человек слышен на 48 кГц, луч дальше уточняется."""
+        scale = float(self.capture_rate) / float(self.proc_rate or OUT_RATE)
+        self.delays = np.asarray(self.delays, np.float64) * scale
+        az = self.azimuth
+        word = self.word
+        self._echo = False
+        self.proc_rate = self.capture_rate
+        self.ema = None
+        self._last_voiced = False
+        self.speech.reset()
+        self.decim.reset()
+        self._down.reset()
+        self._down_ref.reset()
+        self.align.reset()
+        self.wake_boost.level = -80.0
+        self.wake_boost.gain_db = 0.0
+        self._echo_n = 0
+        self._probe_down.reset()
+        self.ring.n = 0
+        self.ring.i = 0
+        self.azimuth = az
+        self.word = word
+        self.mode = "track"
+        where = "в прежнем луче" if az is None else f"{math.degrees(az) % 360:.0f}°"
+        log.info("Музыка замолчала, слушаю человека %s на 48 кГц", where)
 
     def _switch(self, echo: bool) -> None:
         self._echo = bool(echo)

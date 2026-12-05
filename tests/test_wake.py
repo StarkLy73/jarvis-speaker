@@ -303,7 +303,9 @@ def test_wake_word_heard_over_music():
     a._on_frame(FRAME)
     starts = [kw for t, kw in sent if t == "turn_start"]
     assert len(starts) == 1, sent
-    assert a._media_id is None and not a.out.is_busy()      # музыка замолчала сразу
+    assert a._media_id == "m1" and a.out.is_busy()
+    assert a.out._cur.env_to == 0.0
+    assert a.out._cur.env == 0.0 or abs(a.out._cur.env_dur - 0.5) < 1e-6
     a._cancel_all_timers()
 
 

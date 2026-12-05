@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import jarvis_proto as proto
 
 from jarvis_speaker import update as upd
+from jarvis_speaker.core.dialog import RESTORE_S
 from jarvis_speaker.wake.deploy import DeployError
 
 if TYPE_CHECKING:
@@ -53,6 +54,11 @@ class Protocol:
                     # радио, своя музыка: колонка остаётся «готова» и слышит кодовое слово
                     app._media_id = m.get("id", "")
                     app._ensure_song_report()
+                    if app._media_ducked:
+                        # прошлый трек приглушали. Этот сервер снова прислал музыку:
+                        # громкость поднимается к обычной за секунду.
+                        app.out.fade_gain(1.0, RESTORE_S, app._media_id, start=0.0)
+                        app._media_ducked = None
                 else:
                     app._media_id = None
                     app.barge.reset()
@@ -63,6 +69,8 @@ class Protocol:
                 app.tv.on_stream_end(sid_)
                 if sid_ and sid_ == app._media_id:
                     app._media_id = None
+                if sid_ and sid_ == app._media_ducked:
+                    app._media_ducked = None
                 if app.out.abort(sid_):
                     log.info("Звук остановлен по команде сервера (затухание %d мс)", app.out.fade_ms)
                     app.link.send_json("playback_done", id=sid_, aborted=True)

@@ -22,6 +22,9 @@ from jarvis_speaker.wake.confirm import POST_MS, CommandCapture, confirm_pcm
 from jarvis_speaker.wake.level import WakeNorm
 from jarvis_speaker.wake.oww import model_window_samples
 
+DUCK_S = 0.5          # музыка уходит в тишину, когда слово принято поверх неё
+RESTORE_S = 1.0       # и возвращается к прежней громкости после разговора
+
 if TYPE_CHECKING:
     from .app import App
 
@@ -70,6 +73,7 @@ class Dialog:
         app._follow_stream = None
         app._own_stream = None
         app.out.duck_db = 0.0
+        app._media_ducked = None
         app._cancel_all_timers()
         app.out.stop()
         app.turn = None
@@ -90,6 +94,7 @@ class Dialog:
         app._reset_wake()
         if not app._follow_stream:          # продолжение реплики — тот же разговор, луч остаётся
             self._drop_beam()
+            self.restore_media()
         app._mic_quiet_until = time.time() + 0.3
 
 
@@ -101,6 +106,7 @@ class Dialog:
             app._follow_stream = None
             app._own_stream = None
             app.out.duck_db = 0.0
+            app._media_ducked = None
             app._turn_db_until = time.time() + 3
             app.out.stop()
             app._cancel_all_timers()
@@ -210,13 +216,35 @@ class Dialog:
                 log.info("Кодовое слово проигнорировано: состояние изменилось")
                 app.feed.event("ignored", state="изменилось, пока считали")
 
+    def silence_media(self) -> None:
+        """Текущий трек мешает слышать человека. Громкость уходит в тишину за полсекунды.
+
+        Поток не закрываем: что играть дальше, присылает сервер. К прежнему уровню
+        эта же музыка вернётся за секунду, когда разговор кончится.
+        """
+        app = self.app
+        sid = app._media_id
+        if not sid:
+            return
+        log.info("Слушаю: музыка затихает за %.1f с", DUCK_S)
+        app._media_ducked = sid
+        app.out.fade_gain(0.0, DUCK_S, sid)
+
+
+    def restore_media(self) -> None:
+        """Вернуть приглушённую музыку к той громкости, с которой она играла."""
+        app = self.app
+        sid = app._media_ducked
+        if not sid or app._media_id != sid or app.out.playing_id() != sid:
+            return
+        log.info("Музыка возвращается к прежней громкости за %.0f с", RESTORE_S)
+        app.out.fade_gain(1.0, RESTORE_S, sid)
+        app._media_ducked = None
+
+
     def _open_turn(self, det, remote, heard):
         app = self.app
-        if app._media_playing():
-            # музыка замолкает сразу: человека должно быть слышно (сервер поставит её на паузу)
-            log.info("Кодовое слово поверх музыки: останавливаю звук")
-            app._media_id = None
-            app.out.stop()
+        self.silence_media()
         if remote and not heard:
             app._start_turn("panel")
             app.feed.event("fire", word="panel", turn=app.turn["id"])
@@ -337,6 +365,7 @@ class Dialog:
                 app.turn = None
             if hasattr(app.wake, "score"):
                 app.wake.score = float(score)
+            self.silence_media()
             self.start_turn(word or getattr(app.wake, "name", "") or "jarvis", frames=frames)
 
     def start_turn(self, word="", follow_up=False, style=None, style_p=None, barge=False,
@@ -521,6 +550,7 @@ class Dialog:
             if self._heard_cue or app.turn is not None or not app._can_listen():
                 return
             self._heard_cue = True
+            self.silence_media()
         log.info("Детектор «%s»: слушаю", word or "слово")
         app.resolver.update(phase="listen")
         if app.cfg["sounds"].get("wake_ack", True):
@@ -534,6 +564,7 @@ class Dialog:
             self._heard_cue = False
             if cued and app.turn is None and app.resolver.facts()["phase"] == "listen":
                 app.resolver.update(phase=None)
+                self.restore_media()
 
     def _show_listening(self, word, style, tid, hearing=False):
         """Кольцо «слушаю». Тон уже сыгран в момент детектора, второй раз не повторяем."""
@@ -602,6 +633,8 @@ class Dialog:
             app._own_stream = None
         if stream_id and stream_id == app._media_id:
             app._media_id = None
+        if stream_id and stream_id == app._media_ducked:
+            app._media_ducked = None
         with app._lock:
             follow = stream_id and stream_id == app._follow_stream
             if app.resolver.facts()["phase"] == "speak":

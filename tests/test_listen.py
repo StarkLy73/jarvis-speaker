@@ -147,8 +147,28 @@ def test_music_stops_when_word_fires():
     a, sent, rings, _ = _app({"wake_confirm": 1})
     _media(a)
     _fire(a)
-    assert a.turn is not None and a._media_id is None and not a.out.is_busy()
+    assert a.turn is not None and a._media_id == "m1" and a.out.is_busy()
     assert rings[-1] == "listen"
+    ducked = a.out._cur
+    assert ducked.env_to == 0.0
+    assert ducked.env == 0.0 or abs(ducked.env_dur - 0.5) < 1e-6
+    assert not [t for t, _ in sent if t == "playback_done"]
+    a._cancel_all_timers()
+
+
+def test_hearing_cue_ducks_music_and_plays_the_next_server_track():
+    a, sent, rings, tones = _app()
+    _media(a)
+    a.dialog.cue_heard("jarvis")
+    assert a.resolver.state == "listen" and tones == ["heard"]
+    assert a._media_id == "m1" and a.out.is_busy()
+    assert a.out._cur.env_to == 0.0
+    assert a.out._cur.env == 0.0 or abs(a.out._cur.env_dur - 0.5) < 1e-6
+    assert not [t for t, _ in sent if t == "playback_done"]
+    a._on_json({"t": "tts_start", "id": "m2", "rate": 48000, "media": True})
+    nxt = a.out._cur
+    assert a._media_id == "m2" and nxt.id == "m2"
+    assert nxt.env == 0.0 and nxt.env_to == 1.0 and abs(nxt.env_dur - 1.0) < 1e-6
     a._cancel_all_timers()
 
 

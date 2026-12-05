@@ -57,6 +57,20 @@ def _fake_aplay(tmp):
     return out
 
 
+def test_duck_ramps_down_in_half_a_second_and_back_in_one():
+    ao = AudioOut("sim", simulate=True)
+    ao.start("m", 48000)
+    s = ao._cur
+    ao.fade_gain(0.0, 0.5, "m")
+    down = np.frombuffer(ao._scale(np.full(24000, 16000, np.int16).tobytes(), 0.0, 2, s), np.int16)
+    assert down[0] > 15000 and abs(int(down[-1])) < 80
+    assert np.all(np.diff(down.astype(np.int32)) <= 1)
+    ao.fade_gain(1.0, 1.0, "m")
+    up = np.frombuffer(ao._scale(np.full(48000, 16000, np.int16).tobytes(), 0.0, 2, s), np.int16)
+    assert abs(int(up[0])) < 80 and up[-1] > 15000
+    assert np.all(np.diff(up.astype(np.int32)) >= -1)
+
+
 def test_fade_out_shape():
     x = np.full((4800, 2), 10000, np.int16).tobytes()
     y = np.frombuffer(fade_out(x, 2, 2), np.int16).reshape(-1, 2)
