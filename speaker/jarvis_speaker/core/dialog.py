@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import jarvis_proto as proto
 
 from jarvis_speaker.audio.levels import frame_db
+from jarvis_speaker.audio.sounds import HEARD_DB
 from jarvis_speaker.wake import gate as wake_gate
 from jarvis_speaker.wake.confirm import POST_MS, CommandCapture, confirm_pcm
 from jarvis_speaker.wake.level import WakeNorm
@@ -211,15 +212,10 @@ class Dialog:
     def _open_turn(self, det, remote, heard):
         app = self.app
         if app._media_playing():
-            if app._confirm_mode() and not remote:
-                # пока сервер проверяет слово, музыка только тише (человека слышно);
-                # подтвердит — поставит её на паузу сам, не подтвердит — громкость вернётся
-                app.out.duck_db = float(app.cfg["wake"].get("duck_db", -18.0))
-            else:
-                # музыка замолкает сразу: человека должно быть слышно (сервер поставит её на паузу)
-                log.info("Кодовое слово поверх музыки: останавливаю звук")
-                app._media_id = None
-                app.out.stop()
+            # музыка замолкает сразу: человека должно быть слышно (сервер поставит её на паузу)
+            log.info("Кодовое слово поверх музыки: останавливаю звук")
+            app._media_id = None
+            app.out.stop()
         if remote and not heard:
             app._start_turn("panel")
             app.feed.event("fire", word="panel", turn=app.turn["id"])
@@ -347,9 +343,7 @@ class Dialog:
         app = self.app
         app.tv.on_interrupt()               # прежний ответ на экране больше не печатается
         tid = proto.new_id()
-        verify = (app._confirm_mode() and not follow_up and not barge
-                  and word not in ("panel", "manual"))
-        app.turn = {"id": tid, "streaming": True, "confirmed": not verify, "stopped": False,
+        app.turn = {"id": tid, "streaming": True, "confirmed": True, "stopped": False,
                      "barge": barge, "ack": True}
         app._follow_stream = None
         app._own_stream = None
@@ -368,19 +362,11 @@ class Dialog:
                 log.info("Громкость ответа на эту реплику: %+.0f дБ («%s»%s)", app._turn_db, word,
                          f", {style}" if style else "")
             if style and (wc.get("style_ack", {}) or {}).get(style) is False:
-                app.turn["ack"] = False
-                if not verify:
-                    app.resolver.skip_next_ack()    # «ответить без звукового сигнала»
+                app.turn["ack"] = False          # «ответить без звукового сигнала»
         a = app.cfg["audio"]
         if frames is not None:
             pre = frames
-            if verify:
-                log.info("Кодовое слово%s от слуха, диалог %s: жду проверки сервера",
-                         f" «{word}»" if word else "", tid)
-                app.resolver.update(phase="verify")
-            else:
-                log.info("Кодовое слово%s от слуха, диалог %s", f" «{word}»" if word else "", tid)
-                app.resolver.update(phase="wake")
+            self._show_listening(word, style, tid, hearing=True)
         elif barge:
             # громкий голос уже звучит: серверу — и его начало
             pre = app._preroll(int(app.barge.cfg["preroll_ms"]))
@@ -391,18 +377,10 @@ class Dialog:
             pre = app._preroll(int(app.cfg["dialog"]["follow_up_preroll_ms"]))
             log.info("Продолжение разговора: слушаю без кодового слова, диалог %s", tid)
             app.resolver.update(phase="listen")
-        elif verify:
-            # всё кодовое слово целиком и то, что сказано сразу за ним, — одной записью:
-            # Whisper слышит «Джарвис, включи свет» как одну фразу. Кольцо пока не меняется
-            pre = app._preroll(int(app.cfg["wake"].get("preroll_ms", 2000)))
-            log.info("Кодовое слово%s%s, диалог %s: жду проверки сервера", f" «{word}»" if word else "",
-                     f" ({style})" if style else "", tid)
-            app.resolver.update(phase="verify")
         else:
-            pre = app._preroll(int(a["preroll_ms"]))
-            log.info("Кодовое слово%s%s, диалог %s", f" «{word}»" if word else "",
-                     f" ({style})" if style else "", tid)
-            app.resolver.update(phase="wake")
+            # слово целиком и то, что сказано сразу за ним: сервер слышит фразу с начала
+            pre = app._preroll(int(app.cfg["wake"].get("preroll_ms", 2000)))
+            self._show_listening(word, style, tid)
         msg = {"turn": tid, "rate": a["mic_rate"],
                "wake_word": "barge" if barge else ("follow_up" if follow_up else (word or app.wake.name)),
                "preroll_ms": len(pre) * a["chunk_ms"]}
@@ -431,8 +409,6 @@ class Dialog:
         app.link.send_json("turn_start", **msg)
         for f in pre:
             app.link.send_binary(f)
-        if not follow_up and not verify:
-            app._set_timer("wake", 0.5, lambda: app._wake_to_listen(tid))
         app._set_timer("maxlisten", app.cfg["timeouts"]["listen_max_s"],
                         lambda: app._on_timeout(tid, "listen_timeout"))
 
@@ -537,8 +513,19 @@ class Dialog:
     # ================= сообщения сервера =================
 
 
+    def _show_listening(self, word, style, tid, hearing=False):
+        """Кольцо «слушаю» и тихий тон. Запись на сервер уже идёт."""
+        app = self.app
+        where = " от слуха" if hearing else ""
+        log.info("Кодовое слово%s%s%s, диалог %s: сервер слушает",
+                 where, f" «{word}»" if word else "", f" ({style})" if style else "", tid)
+        app.resolver.update(phase="listen")
+        if app.turn.get("ack", True) and app.cfg["sounds"].get("wake_ack", True):
+            app.sounds.play("heard", extra_db=HEARD_DB)
+
+
     def on_wake_ok(self, m):
-        """Сервер подтвердил кодовое слово (Whisper): теперь можно показать «слушаю»."""
+        """Старый сервер ещё присылает wake_ok. Слово уже принято на колонке."""
         app = self.app
         tr = app.turn
         if not tr or m.get("turn") != tr["id"] or tr.get("confirmed"):
@@ -610,9 +597,8 @@ class Dialog:
 
 
     def confirm_mode(self) -> bool:
-        """Сервер сам скажет, когда показывать «слушаю» (wake_ok)."""
-        app = self.app
-        return bool(app._listen.get("wake_confirm"))
+        """Проверка слова только на колонке. Флаг сервера wake_confirm не ждём."""
+        return False
 
 
     def barge_on(self) -> bool:

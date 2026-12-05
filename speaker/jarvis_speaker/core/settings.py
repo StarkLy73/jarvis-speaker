@@ -65,8 +65,9 @@ class Settings:
             elif pen is False:
                 app.penalty.configure(enabled=False)
             app._apply_strict()
-        log.info("Слушание от сервера: подтверждение слова %s, перебивание %s, порог не ниже %s, "
-                 "шагов подряд %s", "да" if d.get("wake_confirm") else "нет",
+        if d.get("wake_confirm"):
+            log.info("Сервер просит подтверждать кодовое слово — колонка это не делает")
+        log.info("Слушание от сервера: перебивание %s, порог не ниже %s, шагов подряд %s",
                  "да" if d.get("barge") else "нет", d.get("min_threshold", "—"),
                  d.get("min_patience", "—"))
 

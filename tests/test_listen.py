@@ -1,5 +1,5 @@
-"""Колонка 0.11.0: проверка «это голос», «слушаю» только после подтверждения сервером,
-строже после ложных, музыка тише на время проверки, перебивание громким голосом."""
+"""Колонка: проверка «это голос», «слушаю» сразу после своего детектора,
+строже после ложных, музыка замолкает, перебивание громким голосом."""
 import os
 import sys
 from pathlib import Path
@@ -106,56 +106,49 @@ def test_app_drops_fire_without_voice():
 
 # ---------------- подтверждение сервером ----------------
 
-def test_legacy_server_shows_wake_at_once():
-    a, sent, rings, tones = _app()            # сервер без listen: как раньше
-    _fire(a)
-    assert rings[-1] == "wake" and starts(sent)[0]["preroll_ms"] == 600
-    a._cancel_all_timers()
-
-
-def test_nothing_visible_until_wake_ok():
-    a, sent, rings, tones = _app({"wake_confirm": 1})
+def test_wake_shows_listen_and_quiet_tone_at_once():
+    a, sent, rings, tones = _app()
     _fire(a)
     st = starts(sent)
     assert len(st) == 1 and st[0]["preroll_ms"] == 2000, st     # слово целиком в начале записи
-    assert a.resolver.state == "verify" and rings[-1] == "ready" and not tones
-    assert not [s for t, s in sent if t == "state" and s["state"] != "ready"]
+    assert a.resolver.state == "listen" and rings[-1] == "listen" and tones == ["heard"]
+    assert [s for t, s in sent if t == "state" and s["state"] == "listen"]
     a._on_frame(FRAME)
     assert sent[-1] == ("bin", 1280)                               # звук идёт серверу
     a._on_json({"t": "wake_ok", "turn": a.turn["id"], "quiet": True})
-    assert rings[-1] == "listen" and tones == ["ack"]
+    assert tones == ["heard"]                                      # повторного сигнала нет
     a._cancel_all_timers()
 
 
-def test_phrase_ends_before_confirmation():
+def test_server_flag_does_not_hide_listen():
     a, sent, rings, tones = _app({"wake_confirm": 1})
     _fire(a)
+    assert a.resolver.state == "listen" and rings[-1] == "listen" and tones == ["heard"]
     tid = a.turn["id"]
     a._on_json({"t": "turn_stop", "turn": tid, "reason": "eos"})
-    assert rings[-1] == "ready" and a.turn["stopped"]
+    assert rings[-1] == "think" and a.turn.get("confirmed")
     a._on_json({"t": "wake_ok", "turn": tid, "quiet": False})
-    assert rings[-1] == "think" and not tones                       # говорили сразу — без сигнала
+    assert tones == ["heard"]
     a._cancel_all_timers()
 
 
-def test_rejected_wake_is_invisible_and_raises_threshold():
+def test_rejected_wake_ends_turn_and_raises_threshold():
     a, sent, rings, tones = _app({"wake_confirm": 1})
     _fire(a)
     tid = a.turn["id"]
     p0 = a.penalty.value()
+    assert rings[-1] == "listen" and tones == ["heard"]
     a._on_json({"t": "turn_end", "turn": tid, "reason": "no_wake"})
     assert a.turn is None and a.penalty.value() > p0
-    assert set(rings) == {"ready"} and not tones                    # ничего не мигнуло
+    assert rings[-1] == "ready"
 
 
-def test_music_only_ducks_while_checking():
+def test_music_stops_when_word_fires():
     a, sent, rings, _ = _app({"wake_confirm": 1})
     _media(a)
     _fire(a)
-    assert a.turn is not None and a.out.is_busy() and a.out.duck_db < 0
-    a._on_json({"t": "turn_end", "turn": a.turn["id"], "reason": "no_wake"})
-    assert a.out.is_busy() and a.out.duck_db == 0.0                 # музыка играет дальше
-    a._on_json({"t": "tts_end", "id": "m1", "abort": True})
+    assert a.turn is not None and a._media_id is None and not a.out.is_busy()
+    assert rings[-1] == "listen"
     a._cancel_all_timers()
 
 

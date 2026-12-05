@@ -34,7 +34,7 @@ def test_app_reports_fire_gate_and_scores_when_watched():
     assert g and g[-1]["kind"] == "gate" and "голоса" in g[-1]["why"], g
     _fire(a)
     f = feeds(sent)[-1]
-    assert f["kind"] == "fire" and f["turn"] == a.turn["id"] and f["verify"] is True, f
+    assert f["kind"] == "fire" and f["turn"] == a.turn["id"] and f["verify"] is False, f
     # оценки — только пока панель смотрит
     a._on_json({"t": "turn_end", "turn": a.turn["id"], "reason": "no_wake"})
     det = make_det([0.1] * 30)

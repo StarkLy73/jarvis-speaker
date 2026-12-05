@@ -169,7 +169,7 @@ def test_deploy_separate_models_hot_swap_and_reset():
         ts = [kw for t, kw in sent if t == "turn_start"][-1]
         assert ts["wake_word"] == "jarvis_whisper" and ts["wake_style"] == "whisper"
         assert a._turn_db == -12
-        assert a.resolver.state == "wake" and "ack" not in tones     # шёпот — без сигнала
+        assert a.resolver.state == "listen" and "heard" not in tones  # шёпот — без сигнала
         a._abort_turn()
         # перезапуск колонки — набор сервера остаётся
         a.close()
