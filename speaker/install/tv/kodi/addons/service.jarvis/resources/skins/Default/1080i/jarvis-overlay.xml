@@ -1,0 +1,644 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Ассистент поверх изображения. Свойства окна ставит service.py:
+     state (wake|listen|think|speak|error|ready), heard, heard_gone, reply, jfont, orb, led1..12 (AARRGGBB), list, item1..8, toast -->
+<window type="dialog">
+  <depth>0.10</depth>
+  <animation effect="fade" start="0" end="100" time="220">WindowOpen</animation>
+  <animation effect="fade" start="100" end="0" time="150">WindowClose</animation>
+  <controls>
+    <!-- ассистент внизу экрана -->
+    <control type="group">
+      <visible>!String.IsEmpty(Window.Property(orb))</visible>
+      <animation effect="fade" start="0" end="100" time="250">Visible</animation>
+      <animation effect="fade" start="100" end="0" time="400">Hidden</animation>
+      <control type="image">
+        <left>0</left>
+        <top>470</top>
+        <width>1920</width>
+        <height>610</height>
+        <texture>jarvis_scrim.png</texture>
+      </control>
+      <!-- что услышали: «в кавычках»; когда ответ начинает звучать — уходит вверх -->
+      <control type="label">
+        <left>300</left>
+        <top>850</top>
+        <width>1520</width>
+        <height>200</height>
+        <font>font37</font>
+        <align>left</align>
+        <aligny>center</aligny>
+        <wrapmultiline>true</wrapmultiline>
+        <textcolor>D8E6F4FF</textcolor>
+        <shadowcolor>A0000000</shadowcolor>
+        <label>$INFO[Window.Property(heard),«,»]</label>
+        <visible>String.IsEmpty(Window.Property(heard_gone)) + String.IsEmpty(Window.Property(jfont))</visible>
+        <animation effect="fade" start="0" end="100" time="200">Visible</animation>
+        <animation type="Hidden">
+          <effect type="fade" start="100" end="0" time="280"/>
+          <effect type="slide" start="0,0" end="0,-50" time="280" tween="cubic" easing="in"/>
+        </animation>
+      </control>
+      <!-- ответ: печатается в такт речи колонки -->
+      <control type="label">
+        <left>300</left>
+        <top>850</top>
+        <width>1520</width>
+        <height>200</height>
+        <font>font37</font>
+        <align>left</align>
+        <aligny>center</aligny>
+        <wrapmultiline>true</wrapmultiline>
+        <textcolor>FFFFFFFF</textcolor>
+        <shadowcolor>C0000000</shadowcolor>
+        <label>$INFO[Window.Property(reply)]</label>
+        <visible>!String.IsEmpty(Window.Property(heard_gone)) + String.IsEmpty(Window.Property(jfont))</visible>
+        <animation effect="fade" start="0" end="100" time="150" delay="120">Visible</animation>
+      </control>
+      <!-- то же своим шрифтом подписей (колонка 0.10.3, оформление с шрифтами jarvis_*); что услышали: «в кавычках»; когда ответ начинает звучать — уходит вверх -->
+      <control type="label">
+        <left>300</left>
+        <top>850</top>
+        <width>1520</width>
+        <height>200</height>
+        <font>jarvis_heard</font>
+        <align>left</align>
+        <aligny>center</aligny>
+        <wrapmultiline>true</wrapmultiline>
+        <textcolor>D8E6F4FF</textcolor>
+        <shadowcolor>A0000000</shadowcolor>
+        <label>$INFO[Window.Property(heard)]</label>
+        <visible>String.IsEmpty(Window.Property(heard_gone)) + !String.IsEmpty(Window.Property(jfont))</visible>
+        <animation effect="fade" start="0" end="100" time="200">Visible</animation>
+        <animation type="Hidden">
+          <effect type="fade" start="100" end="0" time="280"/>
+          <effect type="slide" start="0,0" end="0,-50" time="280" tween="cubic" easing="in"/>
+        </animation>
+      </control>
+      <!-- ответ: печатается в такт речи колонки -->
+      <control type="label">
+        <left>300</left>
+        <top>850</top>
+        <width>1520</width>
+        <height>200</height>
+        <font>jarvis_reply</font>
+        <align>left</align>
+        <aligny>center</aligny>
+        <wrapmultiline>true</wrapmultiline>
+        <textcolor>FFFFFFFF</textcolor>
+        <shadowcolor>C0000000</shadowcolor>
+        <label>$INFO[Window.Property(reply)]</label>
+        <visible>!String.IsEmpty(Window.Property(heard_gone)) + !String.IsEmpty(Window.Property(jfont))</visible>
+        <animation effect="fade" start="0" end="100" time="150" delay="120">Visible</animation>
+      </control>
+      <!-- ассистент в левом нижнем углу: 12 виртуальных светодиодов (те же анимации,
+           что у кольца колонки) вокруг значка -->
+      <control type="group">
+        <left>60</left>
+        <top>844</top>
+        <control type="image">
+          <left>-40</left>
+          <top>-40</top>
+          <width>280</width>
+          <height>280</height>
+          <texture colordiffuse="FF3FD0FF">jarvis_glow.png</texture>
+          <visible>String.IsEqual(Window.Property(state),wake) | String.IsEqual(Window.Property(state),listen)</visible>
+          <animation effect="fade" start="0" end="55" time="300">Visible</animation>
+          <animation effect="fade" start="55" end="0" time="300">Hidden</animation>
+        </control>
+        <control type="image">
+          <left>-20</left>
+          <top>-20</top>
+          <width>240</width>
+          <height>240</height>
+          <texture colordiffuse="90FF4D4D">jarvis_glow.png</texture>
+          <visible>String.IsEqual(Window.Property(state),error)</visible>
+        </control>
+        <control type="image">
+          <left>46</left>
+          <top>46</top>
+          <width>108</width>
+          <height>108</height>
+          <texture>jarvis_core.png</texture>
+          <animation effect="zoom" start="100" end="107" center="54,54" time="260" tween="sine" pulse="true" condition="String.IsEqual(Window.Property(state),speak)">Conditional</animation>
+        </control>
+        <control type="image">
+          <left>78</left>
+          <top>4</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="38FFFFFF">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>78</left>
+          <top>4</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="$INFO[Window.Property(led1)]">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>115</left>
+          <top>14</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="38FFFFFF">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>115</left>
+          <top>14</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="$INFO[Window.Property(led2)]">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>142</left>
+          <top>41</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="38FFFFFF">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>142</left>
+          <top>41</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="$INFO[Window.Property(led3)]">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>152</left>
+          <top>78</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="38FFFFFF">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>152</left>
+          <top>78</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="$INFO[Window.Property(led4)]">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>142</left>
+          <top>115</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="38FFFFFF">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>142</left>
+          <top>115</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="$INFO[Window.Property(led5)]">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>115</left>
+          <top>142</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="38FFFFFF">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>115</left>
+          <top>142</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="$INFO[Window.Property(led6)]">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>78</left>
+          <top>152</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="38FFFFFF">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>78</left>
+          <top>152</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="$INFO[Window.Property(led7)]">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>41</left>
+          <top>142</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="38FFFFFF">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>41</left>
+          <top>142</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="$INFO[Window.Property(led8)]">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>14</left>
+          <top>115</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="38FFFFFF">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>14</left>
+          <top>115</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="$INFO[Window.Property(led9)]">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>4</left>
+          <top>78</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="38FFFFFF">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>4</left>
+          <top>78</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="$INFO[Window.Property(led10)]">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>14</left>
+          <top>41</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="38FFFFFF">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>14</left>
+          <top>41</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="$INFO[Window.Property(led11)]">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>41</left>
+          <top>14</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="38FFFFFF">jarvis_led.png</texture>
+        </control>
+        <control type="image">
+          <left>41</left>
+          <top>14</top>
+          <width>44</width>
+          <height>44</height>
+          <texture colordiffuse="$INFO[Window.Property(led12)]">jarvis_led.png</texture>
+        </control>
+      </control>
+    </control>
+
+    <!-- пронумерованный список: результаты поиска, «включи третий» -->
+    <control type="group">
+      <left>400</left>
+      <top>90</top>
+      <visible>!String.IsEmpty(Window.Property(list))</visible>
+      <animation effect="fade" start="0" end="100" time="250">Visible</animation>
+      <animation effect="fade" start="100" end="0" time="300">Hidden</animation>
+      <control type="image">
+        <left>0</left>
+        <top>0</top>
+        <width>1120</width>
+        <height>400</height>
+        <texture border="30" colordiffuse="E00D1B2A">jarvis_panel.png</texture>
+        <visible>String.IsEmpty(Window.Property(item5))</visible>
+      </control>
+      <control type="image">
+        <left>0</left>
+        <top>0</top>
+        <width>1120</width>
+        <height>544</height>
+        <texture border="30" colordiffuse="E00D1B2A">jarvis_panel.png</texture>
+        <visible>!String.IsEmpty(Window.Property(item5)) + String.IsEmpty(Window.Property(item7))</visible>
+      </control>
+      <control type="image">
+        <left>0</left>
+        <top>0</top>
+        <width>1120</width>
+        <height>700</height>
+        <texture border="30" colordiffuse="E00D1B2A">jarvis_panel.png</texture>
+        <visible>!String.IsEmpty(Window.Property(item7))</visible>
+      </control>
+      <control type="label">
+        <left>56</left>
+        <top>28</top>
+        <width>1010</width>
+        <height>60</height>
+        <font>font37</font>
+        <textcolor>FF3FD0FF</textcolor>
+        <label>$INFO[Window.Property(list_title)]</label>
+      </control>
+      <control type="grouplist">
+        <left>40</left>
+        <top>104</top>
+        <width>1040</width>
+        <height>584</height>
+        <orientation>vertical</orientation>
+        <itemgap>4</itemgap>
+        <usecontrolwidth>true</usecontrolwidth>
+        <control type="group">
+          <width>1040</width>
+          <height>68</height>
+          <visible>!String.IsEmpty(Window.Property(item1))</visible>
+          <control type="image">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <texture colordiffuse="FF3FD0FF">jarvis_badge.png</texture>
+          </control>
+          <control type="label">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <font>font27</font>
+            <align>center</align>
+            <aligny>center</aligny>
+            <textcolor>FF0D1B2A</textcolor>
+            <label>$NUMBER[1]</label>
+          </control>
+          <control type="label">
+            <left>84</left>
+            <top>0</top>
+            <width>940</width>
+            <height>68</height>
+            <font>font32</font>
+            <aligny>center</aligny>
+            <textcolor>FFFFFFFF</textcolor>
+            <label>$INFO[Window.Property(item1)]</label>
+          </control>
+        </control>
+        <control type="group">
+          <width>1040</width>
+          <height>68</height>
+          <visible>!String.IsEmpty(Window.Property(item2))</visible>
+          <control type="image">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <texture colordiffuse="FF3FD0FF">jarvis_badge.png</texture>
+          </control>
+          <control type="label">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <font>font27</font>
+            <align>center</align>
+            <aligny>center</aligny>
+            <textcolor>FF0D1B2A</textcolor>
+            <label>$NUMBER[2]</label>
+          </control>
+          <control type="label">
+            <left>84</left>
+            <top>0</top>
+            <width>940</width>
+            <height>68</height>
+            <font>font32</font>
+            <aligny>center</aligny>
+            <textcolor>FFFFFFFF</textcolor>
+            <label>$INFO[Window.Property(item2)]</label>
+          </control>
+        </control>
+        <control type="group">
+          <width>1040</width>
+          <height>68</height>
+          <visible>!String.IsEmpty(Window.Property(item3))</visible>
+          <control type="image">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <texture colordiffuse="FF3FD0FF">jarvis_badge.png</texture>
+          </control>
+          <control type="label">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <font>font27</font>
+            <align>center</align>
+            <aligny>center</aligny>
+            <textcolor>FF0D1B2A</textcolor>
+            <label>$NUMBER[3]</label>
+          </control>
+          <control type="label">
+            <left>84</left>
+            <top>0</top>
+            <width>940</width>
+            <height>68</height>
+            <font>font32</font>
+            <aligny>center</aligny>
+            <textcolor>FFFFFFFF</textcolor>
+            <label>$INFO[Window.Property(item3)]</label>
+          </control>
+        </control>
+        <control type="group">
+          <width>1040</width>
+          <height>68</height>
+          <visible>!String.IsEmpty(Window.Property(item4))</visible>
+          <control type="image">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <texture colordiffuse="FF3FD0FF">jarvis_badge.png</texture>
+          </control>
+          <control type="label">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <font>font27</font>
+            <align>center</align>
+            <aligny>center</aligny>
+            <textcolor>FF0D1B2A</textcolor>
+            <label>$NUMBER[4]</label>
+          </control>
+          <control type="label">
+            <left>84</left>
+            <top>0</top>
+            <width>940</width>
+            <height>68</height>
+            <font>font32</font>
+            <aligny>center</aligny>
+            <textcolor>FFFFFFFF</textcolor>
+            <label>$INFO[Window.Property(item4)]</label>
+          </control>
+        </control>
+        <control type="group">
+          <width>1040</width>
+          <height>68</height>
+          <visible>!String.IsEmpty(Window.Property(item5))</visible>
+          <control type="image">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <texture colordiffuse="FF3FD0FF">jarvis_badge.png</texture>
+          </control>
+          <control type="label">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <font>font27</font>
+            <align>center</align>
+            <aligny>center</aligny>
+            <textcolor>FF0D1B2A</textcolor>
+            <label>$NUMBER[5]</label>
+          </control>
+          <control type="label">
+            <left>84</left>
+            <top>0</top>
+            <width>940</width>
+            <height>68</height>
+            <font>font32</font>
+            <aligny>center</aligny>
+            <textcolor>FFFFFFFF</textcolor>
+            <label>$INFO[Window.Property(item5)]</label>
+          </control>
+        </control>
+        <control type="group">
+          <width>1040</width>
+          <height>68</height>
+          <visible>!String.IsEmpty(Window.Property(item6))</visible>
+          <control type="image">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <texture colordiffuse="FF3FD0FF">jarvis_badge.png</texture>
+          </control>
+          <control type="label">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <font>font27</font>
+            <align>center</align>
+            <aligny>center</aligny>
+            <textcolor>FF0D1B2A</textcolor>
+            <label>$NUMBER[6]</label>
+          </control>
+          <control type="label">
+            <left>84</left>
+            <top>0</top>
+            <width>940</width>
+            <height>68</height>
+            <font>font32</font>
+            <aligny>center</aligny>
+            <textcolor>FFFFFFFF</textcolor>
+            <label>$INFO[Window.Property(item6)]</label>
+          </control>
+        </control>
+        <control type="group">
+          <width>1040</width>
+          <height>68</height>
+          <visible>!String.IsEmpty(Window.Property(item7))</visible>
+          <control type="image">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <texture colordiffuse="FF3FD0FF">jarvis_badge.png</texture>
+          </control>
+          <control type="label">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <font>font27</font>
+            <align>center</align>
+            <aligny>center</aligny>
+            <textcolor>FF0D1B2A</textcolor>
+            <label>$NUMBER[7]</label>
+          </control>
+          <control type="label">
+            <left>84</left>
+            <top>0</top>
+            <width>940</width>
+            <height>68</height>
+            <font>font32</font>
+            <aligny>center</aligny>
+            <textcolor>FFFFFFFF</textcolor>
+            <label>$INFO[Window.Property(item7)]</label>
+          </control>
+        </control>
+        <control type="group">
+          <width>1040</width>
+          <height>68</height>
+          <visible>!String.IsEmpty(Window.Property(item8))</visible>
+          <control type="image">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <texture colordiffuse="FF3FD0FF">jarvis_badge.png</texture>
+          </control>
+          <control type="label">
+            <left>14</left>
+            <top>10</top>
+            <width>48</width>
+            <height>48</height>
+            <font>font27</font>
+            <align>center</align>
+            <aligny>center</aligny>
+            <textcolor>FF0D1B2A</textcolor>
+            <label>$NUMBER[8]</label>
+          </control>
+          <control type="label">
+            <left>84</left>
+            <top>0</top>
+            <width>940</width>
+            <height>68</height>
+            <font>font32</font>
+            <aligny>center</aligny>
+            <textcolor>FFFFFFFF</textcolor>
+            <label>$INFO[Window.Property(item8)]</label>
+          </control>
+        </control>
+      </control>
+    </control>
+
+    <!-- короткая надпись сверху справа -->
+    <control type="group">
+      <left>1340</left>
+      <top>60</top>
+      <visible>!String.IsEmpty(Window.Property(toast))</visible>
+      <animation effect="slide" start="80,0" end="0,0" time="250" tween="cubic" easing="out">Visible</animation>
+      <animation effect="fade" start="100" end="0" time="300">Hidden</animation>
+      <control type="image">
+        <left>0</left>
+        <top>0</top>
+        <width>520</width>
+        <height>96</height>
+        <texture border="30" colordiffuse="E00D1B2A">jarvis_panel.png</texture>
+      </control>
+      <control type="image">
+        <left>22</left>
+        <top>18</top>
+        <width>60</width>
+        <height>60</height>
+        <texture colordiffuse="FF3FD0FF">jarvis_dots.png</texture>
+      </control>
+      <control type="label">
+        <left>100</left>
+        <top>0</top>
+        <width>396</width>
+        <height>96</height>
+        <font>font32</font>
+        <aligny>center</aligny>
+        <scroll>true</scroll>
+        <textcolor>FFFFFFFF</textcolor>
+        <label>$INFO[Window.Property(toast)]</label>
+      </control>
+    </control>
+  </controls>
+</window>

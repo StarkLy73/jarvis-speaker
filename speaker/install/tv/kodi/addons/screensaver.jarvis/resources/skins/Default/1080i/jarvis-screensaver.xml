@@ -1,0 +1,245 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Заставка: свойства slot (a|b), caption, date, info, music ставит screensaver.py -->
+<window type="dialog">
+  <depth>DepthMax</depth>
+  <animation effect="fade" start="0" end="100" time="1200">WindowOpen</animation>
+  <animation effect="fade" start="100" end="0" time="400">WindowClose</animation>
+  <controls>
+    <control type="image">
+      <left>0</left>
+      <top>0</top>
+      <width>1920</width>
+      <height>1080</height>
+      <texture colordiffuse="FF000000">jarvis_white.png</texture>
+    </control>
+    <!-- Пейзажи: слоты a и b, новый проявляется поверх старого и медленно приближается.
+         Kodi ставит углы картинки в целые пиксели экрана, поэтому медленный зум идёт
+         ступеньками по пикселю. Каждый пейзаж — три одинаковых слоя со сдвигом на 1/3
+         пикселя (непрозрачный, 50 %, 33 % — на экране их среднее): ступеньки слоёв
+         приходятся на разные моменты, видимая ступенька — 1/3 пикселя.
+         Время зума = SLIDE_S + FADE_S из screensaver.py; id: a 101/111/121, b 102/112/122. -->
+    <control type="group">
+      <visible>String.IsEqual(Window.Property(slot),a)</visible>
+      <animation type="Visible">
+        <effect type="fade" start="0" end="100" time="3000"/>
+        <effect type="zoom" start="100" end="110" center="700,500" time="102500" tween="linear"/>
+      </animation>
+      <animation type="Hidden">
+        <effect type="fade" start="100" end="0" time="3000"/>
+        <effect type="zoom" start="110" end="110.3" center="700,500" time="3000" tween="linear"/>
+      </animation>
+      <control type="image" id="101">
+        <left>0</left>
+        <top>0</top>
+        <width>1920</width>
+        <height>1080</height>
+        <aspectratio>scale</aspectratio>
+        <colordiffuse>FFFFFFFF</colordiffuse>
+      </control>
+      <control type="image" id="111">
+        <left>0.333</left>
+        <top>0.333</top>
+        <width>1920</width>
+        <height>1080</height>
+        <aspectratio>scale</aspectratio>
+        <colordiffuse>80FFFFFF</colordiffuse>
+      </control>
+      <control type="image" id="121">
+        <left>0.667</left>
+        <top>0.667</top>
+        <width>1920</width>
+        <height>1080</height>
+        <aspectratio>scale</aspectratio>
+        <colordiffuse>55FFFFFF</colordiffuse>
+      </control>
+    </control>
+    <control type="group">
+      <visible>String.IsEqual(Window.Property(slot),b)</visible>
+      <animation type="Visible">
+        <effect type="fade" start="0" end="100" time="3000"/>
+        <effect type="zoom" start="100" end="110" center="1240,560" time="102500" tween="linear"/>
+      </animation>
+      <animation type="Hidden">
+        <effect type="fade" start="100" end="0" time="3000"/>
+        <effect type="zoom" start="110" end="110.3" center="1240,560" time="3000" tween="linear"/>
+      </animation>
+      <control type="image" id="102">
+        <left>0</left>
+        <top>0</top>
+        <width>1920</width>
+        <height>1080</height>
+        <aspectratio>scale</aspectratio>
+        <colordiffuse>FFFFFFFF</colordiffuse>
+      </control>
+      <control type="image" id="112">
+        <left>0.333</left>
+        <top>0.333</top>
+        <width>1920</width>
+        <height>1080</height>
+        <aspectratio>scale</aspectratio>
+        <colordiffuse>80FFFFFF</colordiffuse>
+      </control>
+      <control type="image" id="122">
+        <left>0.667</left>
+        <top>0.667</top>
+        <width>1920</width>
+        <height>1080</height>
+        <aspectratio>scale</aspectratio>
+        <colordiffuse>55FFFFFF</colordiffuse>
+      </control>
+    </control>
+    <!-- музыка: фото исполнителя, если есть, поверх пейзажа (три слоя, как у пейзажей) -->
+    <control type="group">
+      <visible>!String.IsEmpty(Window.Property(music)) + !String.IsEmpty(Player.Art(fanart))</visible>
+      <animation effect="fade" start="0" end="100" time="1500">Visible</animation>
+      <animation effect="fade" start="100" end="0" time="1000">Hidden</animation>
+      <animation effect="zoom" start="100" end="108" center="960,540" time="90000" tween="linear" pulse="true" condition="true">Conditional</animation>
+      <control type="image">
+        <left>0</left>
+        <top>0</top>
+        <width>1920</width>
+        <height>1080</height>
+        <aspectratio>scale</aspectratio>
+        <colordiffuse>FFFFFFFF</colordiffuse>
+        <fadetime>1500</fadetime>
+        <texture background="true">$INFO[Player.Art(fanart)]</texture>
+      </control>
+      <control type="image">
+        <left>0.333</left>
+        <top>0.333</top>
+        <width>1920</width>
+        <height>1080</height>
+        <aspectratio>scale</aspectratio>
+        <colordiffuse>80FFFFFF</colordiffuse>
+        <fadetime>1500</fadetime>
+        <texture background="true">$INFO[Player.Art(fanart)]</texture>
+      </control>
+      <control type="image">
+        <left>0.667</left>
+        <top>0.667</top>
+        <width>1920</width>
+        <height>1080</height>
+        <aspectratio>scale</aspectratio>
+        <colordiffuse>55FFFFFF</colordiffuse>
+        <fadetime>1500</fadetime>
+        <texture background="true">$INFO[Player.Art(fanart)]</texture>
+      </control>
+    </control>
+    <!-- затемнение снизу: текст читается на любом фото -->
+    <control type="image">
+      <left>0</left>
+      <top>420</top>
+      <width>1920</width>
+      <height>660</height>
+      <texture>jarvis_ss_scrim.png</texture>
+    </control>
+
+    <!-- часы -->
+    <control type="group">
+      <left>104</left>
+      <top>612</top>
+      <control type="image" id="201">
+        <left>0</left><top>0</top><width>118</width><height>211</height>
+        <aspectratio>keep</aspectratio>
+      </control>
+      <control type="image" id="202">
+        <left>118</left><top>0</top><width>118</width><height>211</height>
+        <aspectratio>keep</aspectratio>
+      </control>
+      <control type="image" id="203">
+        <left>236</left><top>0</top><width>53</width><height>211</height>
+        <texture>jarvis_colon.png</texture>
+        <animation effect="fade" start="100" end="35" time="1000" pulse="true" condition="true">Conditional</animation>
+      </control>
+      <control type="image" id="204">
+        <left>289</left><top>0</top><width>118</width><height>211</height>
+        <aspectratio>keep</aspectratio>
+      </control>
+      <control type="image" id="205">
+        <left>407</left><top>0</top><width>118</width><height>211</height>
+        <aspectratio>keep</aspectratio>
+      </control>
+    </control>
+    <control type="label">
+      <left>116</left>
+      <top>830</top>
+      <width>1100</width>
+      <height>64</height>
+      <font>font45</font>
+      <textcolor>F2FFFFFF</textcolor>
+      <shadowcolor>90000000</shadowcolor>
+      <label>$INFO[Window.Property(date)]</label>
+    </control>
+    <control type="label">
+      <left>118</left>
+      <top>900</top>
+      <width>1250</width>
+      <height>56</height>
+      <font>font32</font>
+      <textcolor>D9DDF3FF</textcolor>
+      <shadowcolor>90000000</shadowcolor>
+      <label>$INFO[Window.Property(info)]</label>
+    </control>
+
+    <!-- подпись фото -->
+    <control type="label">
+      <left>1010</left>
+      <top>990</top>
+      <width>800</width>
+      <height>40</height>
+      <font>font25_narrow</font>
+      <align>right</align>
+      <textcolor>B3FFFFFF</textcolor>
+      <shadowcolor>90000000</shadowcolor>
+      <label>$INFO[Window.Property(caption)]</label>
+      <visible>String.IsEmpty(Window.Property(music))</visible>
+    </control>
+
+    <!-- что играет -->
+    <control type="group">
+      <visible>!String.IsEmpty(Window.Property(music))</visible>
+      <animation effect="fade" start="0" end="100" time="600">Visible</animation>
+      <animation effect="fade" start="100" end="0" time="400">Hidden</animation>
+      <control type="image">
+        <left>1478</left>
+        <top>512</top>
+        <width>330</width>
+        <height>330</height>
+        <aspectratio>scale</aspectratio>
+        <texture background="true" diffuse="jarvis_cover_mask.png" fallback="jarvis_cover.png">$INFO[Player.Art(thumb)]</texture>
+      </control>
+      <control type="label">
+        <left>760</left>
+        <top>862</top>
+        <width>1050</width>
+        <height>60</height>
+        <font>font45</font>
+        <align>right</align>
+        <scroll>true</scroll>
+        <textcolor>FFFFFFFF</textcolor>
+        <shadowcolor>90000000</shadowcolor>
+        <label>$INFO[MusicPlayer.Title]</label>
+      </control>
+      <control type="label">
+        <left>760</left>
+        <top>926</top>
+        <width>1050</width>
+        <height>48</height>
+        <font>font32</font>
+        <align>right</align>
+        <textcolor>D9DDF3FF</textcolor>
+        <shadowcolor>90000000</shadowcolor>
+        <label>$INFO[MusicPlayer.Artist]$INFO[MusicPlayer.Album, · ,]</label>
+      </control>
+      <control type="progress">
+        <left>1478</left>
+        <top>996</top>
+        <width>330</width>
+        <height>6</height>
+        <info>Player.Progress</info>
+        <texturebg colordiffuse="40FFFFFF">jarvis_cover_mask.png</texturebg>
+        <midtexture colordiffuse="FF3FD0FF">jarvis_cover_mask.png</midtexture>
+      </control>
+    </control>
+  </controls>
+</window>

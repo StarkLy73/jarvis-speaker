@@ -1,0 +1,24 @@
+[Unit]
+Description=JARVIS hearing (микрофоны)
+After=sound.target
+Before=jarvis-speaker.service
+
+[Service]
+Type=simple
+User=jarvis
+WorkingDirectory=/home/jarvis/column
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/home/jarvis/column:/opt/py64/usr/lib/python3.13/site-packages
+Environment=JARVIS_SPEAKER_CONFIG=/etc/jarvis/speaker.toml
+Environment=JARVIS_CPU=2,3
+Environment=JARVIS_REF=/run/jarvis/ref.fifo
+Environment=JARVIS_HEARING_SOCK=/run/jarvis/hearing.sock
+RuntimeDirectory=jarvis
+ExecStartPre=/bin/sh -c 'rm -f /run/jarvis/ref.fifo; mkfifo /run/jarvis/ref.fifo; chmod 666 /run/jarvis/ref.fifo'
+ExecStart=/opt/py64/usr/bin/python3.13 -m hearing --speaker
+CPUAffinity=2 3
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

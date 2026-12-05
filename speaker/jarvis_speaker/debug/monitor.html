@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JARVIS · монитор колонки</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --fg: #1d2330; --muted: #6b7280; --line: #e3e6eb;
+    --accent: #2563eb; --ok: #16a34a; --warn: #d97706; --bad: #dc2626; --floor: #7c3aed;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111418; --card: #1a1f26; --fg: #e6e9ee; --muted: #9aa3af; --line: #2b323c;
+            --accent: #60a5fa; --ok: #4ade80; --warn: #fbbf24; --bad: #f87171; --floor: #a78bfa; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 20px; margin: 4px 0 12px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .badge { font-size: 13px; padding: 2px 10px; border-radius: 99px; background: var(--line); }
+  .badge.ready { background: color-mix(in srgb, var(--ok) 25%, transparent); }
+  .badge.listen, .badge.wake { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+  .badge.think, .badge.speak { background: color-mix(in srgb, var(--warn) 30%, transparent); }
+  .badge.error, .badge.no_network, .badge.searching_server { background: color-mix(in srgb, var(--bad) 30%, transparent); }
+  button, .file { font: inherit; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--line);
+                  background: var(--card); color: var(--fg); cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  .file input { display: none; }
+  .meter { position: relative; height: 18px; background: var(--line); border-radius: 6px; overflow: hidden; flex: 1; min-width: 200px; }
+  .meter .lvl { position: absolute; left: 0; top: 0; bottom: 0; background: var(--ok); transition: width .1s; }
+  .meter .floor { position: absolute; top: 0; bottom: 0; width: 3px; background: var(--floor); }
+  .num { font-variant-numeric: tabular-nums; min-width: 92px; display: inline-block; }
+  canvas { width: 100%; height: 220px; display: block; }
+  .legend span { margin-right: 14px; font-size: 13px; }
+  .legend i { display: inline-block; width: 12px; height: 3px; vertical-align: middle; margin-right: 5px; }
+  a { color: var(--accent); }
+  .clip { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 6px 0; border-top: 1px solid var(--line); font-size: 14px; }
+  .clip .n { flex: 1 1 220px; word-break: break-all; }
+  .clip audio { height: 32px; flex: 1 1 240px; max-width: 100%; }
+  #log { max-height: 180px; overflow: auto; font-size: 13px; }
+  #log div { padding: 2px 0; border-top: 1px solid var(--line); }
+  .fire { color: var(--ok); font-weight: 600; }
+  .near { color: var(--warn); }
+  code { font-size: 12px; word-break: break-all; }
+  #msg { min-height: 1.4em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Монитор колонки <span id="name"></span> <span id="state" class="badge">—</span>
+      <span id="left" class="muted"></span></h1>
+
+  <div class="card">
+    <div class="row">
+      <button id="listen" class="primary">▶ Слушать микрофон</button>
+      <label class="muted">громкость <input id="vol" type="range" min="0" max="30" step="0.5" value="3"></label>
+      <span id="volv" class="muted">×3</span>
+      <span id="lat" class="muted"></span>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <span class="muted">уровень</span>
+      <div class="meter"><div id="lvl" class="lvl"></div><div id="floor" class="floor"></div></div>
+      <span class="num" id="lvlv">— дБ</span>
+      <span class="num" style="color:var(--floor)" id="floorv">фон —</span>
+    </div>
+    <p class="muted" style="margin:8px 0 0">Шкала от −90 до 0 дБ. Фиолетовая черта — фон за последние 10 с
+      (пока колонка сама говорит, фон не считается). Речь у колонки обычно на 15–30 дБ выше фона.</p>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <b>Оценки кодового слова, 20 с</b>
+      <span class="legend" id="legend"></span>
+    </div>
+    <canvas id="chart" width="940" height="220"></canvas>
+    <div class="muted" id="thr"></div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:12px">
+      <b>Громкость колонки</b>
+      <input id="spkvol" type="range" min="0" max="100" step="1" style="flex:1;min-width:160px">
+      <span id="spkvolv" class="num">—</span>
+      <span id="turndb" class="muted"></span>
+    </div>
+    <div class="row">
+      <button id="wake">Разбудить</button>
+      <label class="file">Подставить WAV вместо микрофона<input id="inject" type="file" accept=".wav,audio/wav"></label>
+      <button id="snap">Сохранить последние 10 с</button>
+    </div>
+    <div id="msg" class="muted" style="margin-top:8px"></div>
+    <p class="muted" style="margin:6px 0 0">Подставленная запись проходит весь путь, как сказанная в комнате:
+      детектор, сервер, ответ. Удобно записать на компьютере «Hey Jarvis, который час» и проверять без голоса.</p>
+  </div>
+
+  <div class="card">
+    <b>События</b>
+    <div id="log"></div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <b>Записи</b> <button id="refresh">Обновить</button>
+    </div>
+    <div id="clips"></div>
+  </div>
+
+  <div class="card muted">
+    Слушать в VLC или ffplay (задержка больше, зато без браузера):<br>
+    <code id="wavurl"></code>
+  </div>
+</main>
+
+<script>
+"use strict";
+const K = new URLSearchParams(location.search).get("k") || "";
+const U = (p) => p + (p.includes("?") ? "&" : "?") + "k=" + encodeURIComponent(K);
+const $ = (id) => document.getElementById(id);
+$("wavurl").textContent = location.origin + U("/audio.wav");
+
+const COLORS = ["#2563eb", "#db2777", "#059669", "#d97706", "#7c3aed"];
+const STATES = {ready: "ждёт", wake: "услышала", listen: "слушает", think: "думает", speak: "говорит",
+  error: "ошибка", no_network: "нет сети", searching_server: "ищет сервер", pending_approval: "ждёт одобрения",
+  muted: "микрофон выкл.", boot: "запуск"};
+
+// ---------------- звук ----------------
+let ctx = null, gainNode = null, abort = null, nextT = 0;
+$("vol").oninput = () => { $("volv").textContent = "×" + $("vol").value; if (gainNode) gainNode.gain.value = +$("vol").value; };
+$("listen").onclick = async () => {
+  if (abort) { abort.abort(); abort = null; $("listen").textContent = "▶ Слушать микрофон"; return; }
+  try {
+    ctx = ctx || new AudioContext({sampleRate: 16000});
+    await ctx.resume();
+    gainNode = gainNode || ctx.createGain();
+    gainNode.gain.value = +$("vol").value;
+    gainNode.connect(ctx.destination);
+    abort = new AbortController();
+    $("listen").textContent = "■ Остановить";
+    const r = await fetch(U("/pcm"), {signal: abort.signal, cache: "no-store"});
+    if (!r.ok) throw new Error("сервер ответил " + r.status);
+    const reader = r.body.getReader();
+    let rest = new Uint8Array(0);
+    nextT = 0;
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      const buf = new Uint8Array(rest.length + value.length);
+      buf.set(rest); buf.set(value, rest.length);
+      const n = buf.length >> 1;
+      rest = buf.slice(n * 2);
+      if (!n) continue;
+      const dv = new DataView(buf.buffer, 0, n * 2);
+      const ab = ctx.createBuffer(1, n, 16000);
+      const ch = ab.getChannelData(0);
+      for (let i = 0; i < n; i++) ch[i] = dv.getInt16(i * 2, true) / 32768;
+      const src = ctx.createBufferSource();
+      src.buffer = ab; src.connect(gainNode);
+      const now = ctx.currentTime;
+      if (nextT < now + 0.05 || nextT > now + 1.0) nextT = now + 0.15;   // догнать после пауз
+      src.start(nextT);
+      nextT += ab.duration;
+      $("lat").textContent = "задержка ≈ " + Math.round((nextT - now) * 1000) + " мс";
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") msg("Звук: " + e.message);
+  }
+  abort = null; $("listen").textContent = "▶ Слушать микрофон"; $("lat").textContent = "";
+};
+
+// ---------------- график ----------------
+const hist = [];             // {t, s:{}, thr:{}}
+const marks = [];            // {t, kind, word, score}
+const words = [];
+function colorOf(w) { let i = words.indexOf(w); if (i < 0) { words.push(w); i = words.length - 1; legend(); } return COLORS[i % COLORS.length]; }
+function legend() { $("legend").innerHTML = words.map(w => `<span><i style="background:${colorOf(w)}"></i>${w}</span>`).join(""); }
+
+function draw() {
+  const c = $("chart"), g = c.getContext("2d");
+  const dpr = window.devicePixelRatio || 1, W = c.clientWidth, H = c.clientHeight;
+  if (c.width !== W * dpr) { c.width = W * dpr; c.height = H * dpr; }
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const css = getComputedStyle(document.documentElement);
+  const line = css.getPropertyValue("--line"), muted = css.getPropertyValue("--muted");
+  const L = 30, T = 8, B = 18, span = 20, now = Date.now() / 1000;
+  const x = (t) => L + (W - L - 6) * (1 - (now - t) / span), y = (v) => T + (H - T - B) * (1 - v);
+  g.strokeStyle = line; g.fillStyle = muted; g.font = "11px system-ui"; g.lineWidth = 1;
+  for (const v of [0, 0.25, 0.5, 0.75, 1]) { g.beginPath(); g.moveTo(L, y(v)); g.lineTo(W - 6, y(v)); g.stroke(); g.fillText(v.toFixed(2), 0, y(v) + 4); }
+  for (let s = 0; s <= span; s += 5) g.fillText("−" + s + "с", x(now - s) - 10, H - 3);
+  for (const w of words) {
+    const col = colorOf(w);
+    // пока детектор не слушает (диалог, нет связи), точек нет: линию в паузах не тянем
+    const path = (key) => {
+      g.beginPath(); let prev = null;
+      for (const p of hist) {
+        if (!(w in p[key])) continue;
+        const X = x(p.t), Y = y(p[key][w]);
+        (prev === null || p.t - prev > 0.3) ? g.moveTo(X, Y) : g.lineTo(X, Y);
+        prev = p.t;
+      }
+      g.stroke();
+    };
+    g.strokeStyle = col; g.setLineDash([5, 4]); path("thr"); g.setLineDash([]);
+    g.lineWidth = 2; path("s"); g.lineWidth = 1;
+  }
+  for (const m of marks) {
+    if (now - m.t > span) continue;
+    g.fillStyle = m.kind === "fire" ? css.getPropertyValue("--ok") : css.getPropertyValue("--warn");
+    g.beginPath(); g.arc(x(m.t), y(m.score), 5, 0, 7); g.fill();
+  }
+  while (hist.length && now - hist[0].t > span + 1) hist.shift();
+  while (marks.length && now - marks[0].t > span + 1) marks.shift();
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+// ---------------- состояние ----------------
+const pct = (db) => Math.max(0, Math.min(100, (db + 90) / 90 * 100));
+function logLine(html) { const d = document.createElement("div"); d.innerHTML = html; $("log").prepend(d); while ($("log").children.length > 200) $("log").lastChild.remove(); }
+const hhmmss = (t) => new Date(t * 1000).toLocaleTimeString("ru-RU");
+
+let lastState = null;
+function connect() {
+  const es = new EventSource(U("/events"));
+  es.onmessage = (ev) => {
+    const d = JSON.parse(ev.data);
+    if (d.state !== lastState) {
+      if (lastState) logLine(`${hhmmss(Date.now() / 1000)} состояние: ${STATES[d.state] || d.state}`);
+      lastState = d.state;
+      $("state").textContent = STATES[d.state] || d.state;
+      $("state").className = "badge " + d.state;
+    }
+    const i = d.info || {};
+    $("name").textContent = i.name ? "«" + i.name + "»" : "";
+    $("left").textContent = d.left_s >= 0 ? "выключится через " + Math.ceil(d.left_s / 60) + " мин" : "";
+    $("lvl").style.width = pct(d.level) + "%";
+    $("lvl").style.background = d.level > -3 ? "var(--bad)" : (d.floor != null && d.level > d.floor + 12 ? "var(--accent)" : "var(--ok)");
+    $("lvlv").textContent = d.level.toFixed(0) + " дБ";
+    if (d.floor != null) { $("floor").style.left = pct(d.floor) + "%"; $("floorv").textContent = "фон " + d.floor.toFixed(0) + " дБ"; }
+    for (const s of d.steps) { hist.push(s); Object.keys(s.s).forEach(colorOf); }
+    if (typeof i.volume === "number" && !volDrag) {
+      $("spkvol").value = Math.round(i.volume * 100);
+      $("spkvolv").textContent = Math.round(i.volume * 100) + "%";
+    }
+    $("turndb").textContent = i.turn_db ? `ответ этой реплики ${i.turn_db > 0 ? "+" : ""}${i.turn_db} дБ` : "";
+    const thrParts = [];
+    if (i.thresholds) for (const [w, v] of Object.entries(i.thresholds)) thrParts.push(`${w}: порог ${v.toFixed(2)}`);
+    $("thr").textContent = [
+      i.engine ? "детектор: " + i.engine : "",
+      thrParts.join(", "),
+      i.adaptive ? `поправка на шум ${i.delta >= 0 ? "+" : ""}${(i.delta || 0).toFixed(2)}` : "поправка на шум выключена",
+      i.gain_db ? `усиление ${i.gain_db} дБ` : "",
+      i.injecting ? "идёт подставленная запись" : "",
+      d.state !== "ready" ? "детектор слушает только в состоянии «ждёт»" : "",
+    ].filter(Boolean).join(" · ");
+    for (const e of d.events) {
+      if (e.kind === "fire" || e.kind === "near") {
+        marks.push(e);
+        logLine(`${hhmmss(e.t)} <span class="${e.kind}">${e.kind === "fire" ? "сработало" : "почти"}</span> ${e.word}: ${e.score.toFixed(2)} (порог ${e.threshold.toFixed(2)})`);
+      } else if (e.kind === "clip") {
+        logLine(`${hhmmss(e.t)} запись ${e.name}`); loadClips();
+      } else {
+        logLine(`${hhmmss(e.t)} ${e.text || e.kind}`);
+      }
+    }
+  };
+  es.onerror = () => { $("state").textContent = "нет связи"; $("state").className = "badge error"; lastState = null; };
+}
+connect();
+
+// ---------------- кнопки ----------------
+function msg(t) { $("msg").textContent = t; }
+async function post(path, body) {
+  const r = await fetch(U(path), {method: "POST", body: body || ""});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.ok === false) throw new Error(j.error || ("ошибка " + r.status));
+  return j;
+}
+let volDrag = false, volTimer = null;
+$("spkvol").oninput = () => {
+  volDrag = true;
+  $("spkvolv").textContent = $("spkvol").value + "%";
+  clearTimeout(volTimer);
+  volTimer = setTimeout(() => {
+    post("/volume", JSON.stringify({volume: $("spkvol").value / 100}))
+      .catch(e => msg(e.message)).finally(() => { volDrag = false; });
+  }, 250);
+};
+$("wake").onclick = () => post("/wake").then(() => msg("Колонка разбужена")).catch(e => msg(e.message));
+$("snap").onclick = () => post("/snapshot").then(j => { msg("Сохранено: " + j.name); loadClips(); }).catch(e => msg(e.message));
+$("inject").onchange = async (ev) => {
+  const f = ev.target.files[0]; ev.target.value = "";
+  if (!f) return;
+  msg("Отправляю " + f.name + "…");
+  try { const j = await post("/inject", f); msg(`Подставлено ${j.seconds} с из ${f.name}`); }
+  catch (e) { msg(e.message); }
+};
+
+async function loadClips() {
+  try {
+    const list = await (await fetch(U("/clips"))).json();
+    $("clips").innerHTML = list.length ? list.slice(0, 50).map(c => `<div class="clip">
+      <span class="n">${c.name.replace(/\.wav$/, "")}</span>
+      <audio controls preload="none" src="${U("/clip/" + encodeURIComponent(c.name))}"></audio>
+      <a href="${U("/clip/" + encodeURIComponent(c.name))}" download="${c.name}">скачать</a></div>`).join("")
+      : `<div class="muted">Записей нет. Сработавшие фразы сохраняются сами, остальное — кнопкой «Сохранить последние 10 с».</div>`;
+  } catch (e) { /* монитор выключен */ }
+}
+$("refresh").onclick = loadClips;
+loadClips();
+</script>
+</body>
+</html>

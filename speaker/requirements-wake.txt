@@ -1,0 +1,4 @@
+# Кодовое слово openWakeWord: свой исполнитель ONNX-моделей, без pip-пакета openwakeword.
+# onnxruntime есть для aarch64 (64-битная Raspberry Pi OS) и x86_64; для 32-битной ОС колёс нет.
+numpy>=1.21
+onnxruntime>=1.16

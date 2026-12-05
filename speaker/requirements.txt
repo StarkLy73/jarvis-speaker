@@ -1,0 +1,9 @@
+# Только то, что ставится через pip в окружение колонки.
+websockets>=13
+
+# spidev, gpiozero, lgpio ставятся через apt (python3-spidev python3-gpiozero python3-lgpio),
+# окружение создаётся с --system-site-packages (install.sh делает это сам).
+# Вручную, без apt:  pip install spidev gpiozero lgpio
+
+# Кодовое слово (openWakeWord) — в requirements-wake.txt: ставится отдельно,
+# чтобы колонка работала с заглушкой, даже если onnxruntime для платы нет.

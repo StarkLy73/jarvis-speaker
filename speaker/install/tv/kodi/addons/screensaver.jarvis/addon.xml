@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<addon id="screensaver.jarvis" name="JARVIS: пейзажи" version="1.0.1" provider-name="JARVIS">
+  <requires>
+    <import addon="xbmc.python" version="3.0.0"/>
+  </requires>
+  <extension point="xbmc.ui.screensaver" library="screensaver.py"/>
+  <extension point="xbmc.addon.metadata">
+    <summary lang="en_GB">Landscapes with clock and weather</summary>
+    <summary lang="ru_RU">Пейзажи с часами, погодой и климатом дома</summary>
+    <description lang="ru_RU">Пейзажи сменяются раз в 100 секунд с медленным плавным приближением. Внизу — часы, дата, погода с сервера JARVIS и показания метеостанции колонки. Во время музыки — обложка и название трека. Свои фото и «фото дня» добавляются в панели сервера.</description>
+    <platform>all</platform>
+    <license>MIT</license>
+    <assets>
+      <icon>icon.png</icon>
+    </assets>
+  </extension>
+</addon>
