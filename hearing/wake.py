@@ -16,6 +16,9 @@ log = logging.getLogger("hearing.wake")
 
 SR = 16000
 STEP = 1280
+# Слово 0,4–0,6 с. Кадр модели — 80 мс, поэтому трёх подряд достаточно,
+# чтобы одиночный всплеск не считался словом.
+STREAK = 3
 MEL_CONTEXT = 160 * 3
 MEL_MAX = 10 * 97
 FEAT_MAX = 120
@@ -167,11 +170,12 @@ class WakeWord:
                 log.exception("onnxruntime не установлен, кодовое слово выключено")
         self.words = list(paths)
         self.thresholds = {n: float(threshold) for n in paths}
-        self.patience = max(1, int(patience))
+        self.patience = max(STREAK, int(patience))
         self.word = self.words[0] if self.words else ""
         self.score = 0.0
+        self.hit_scores = ()
         self._buf = np.zeros(0, np.int16)
-        self._streak = {n: 0 for n in paths}
+        self._open = {n: [] for n in paths}
         self._steps = 0
         self._block = 0
         self._floor = None
@@ -195,8 +199,8 @@ class WakeWord:
     def reset(self):
         self._buf = np.zeros(0, np.int16)
         self._steps = 0
-        for n in self._streak:
-            self._streak[n] = 0
+        for n in self._open:
+            self._open[n] = []
         if self.engine is not None:
             self.engine.reset()
 
@@ -255,18 +259,20 @@ class WakeWord:
         for name, sc in scores.items():
             thr = self._floor if self._floor is not None else self.threshold(name)
             if sc >= thr:
-                self._streak[name] += 1
-                if self._streak[name] >= self.patience and (best is None or sc > best[1]):
+                self._open[name].append(float(sc))
+                if len(self._open[name]) >= self.patience and (best is None or sc > best[1]):
                     best = (name, sc)
             else:
-                self._streak[name] = 0
+                self._open[name] = []
         if best is None:
             return False
         self.word, self.score = best[0], float(best[1])
-        self._streak[self.word] = 0
+        self.hit_scores = tuple(self._open[self.word][-self.patience:])
+        self._open[self.word] = []
         weak = self._floor is not None and self.score < self.threshold(self.word)
         kind = "Слабое слово" if weak else "Кодовое слово"
-        log.info("%s «%s»: оценка %.2f", kind, self.word, self.score)
+        shown = ", ".join(f"{s:.2f}" for s in self.hit_scores) or f"{self.score:.2f}"
+        log.info("%s «%s»: %d кадра подряд (%s)", kind, self.word, len(self.hit_scores) or 1, shown)
         return True
 
     def score_pcm(self, pcm: np.ndarray) -> float:

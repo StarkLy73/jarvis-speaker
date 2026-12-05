@@ -28,6 +28,29 @@ def test_chunks_keep_tail():
     assert frames == [b"aaaa", b"aaaa"] and rest == b"aa"
 
 
+class _Step:
+    def __init__(self, mode, azimuth=0.4, word="jarvis"):
+        self.mode = mode
+        self.azimuth = azimuth
+        self.word = word
+        self.phrase = None
+        self.live = None
+        self.scores = ()
+
+
+def test_fired_once_when_detector_starts():
+    ear = feed.ColumnFeed()
+    sent = []
+    ear.send = sent.append
+    ear.observe(_Step("confirm"))
+    ear.observe(_Step("confirm"))
+    assert [m["t"] for m in sent].count("fired") == 1
+    assert sent[0]["t"] == "fired" and sent[0]["word"] == "jarvis"
+    ear.note_listen()
+    ear.observe(_Step("confirm"))
+    assert [m["t"] for m in sent].count("fired") == 2
+
+
 def test_phrase_carries_pcm():
     msg = {"t": "phrase", "word": "jarvis", "pcm": base64.b64encode(b"\x01\x02").decode()}
     blob = feed.pack(msg)
@@ -38,5 +61,6 @@ def test_phrase_carries_pcm():
 if __name__ == "__main__":
     test_pack_roundtrip()
     test_chunks_keep_tail()
+    test_fired_once_when_detector_starts()
     test_phrase_carries_pcm()
     print("ok")

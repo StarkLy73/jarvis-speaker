@@ -41,6 +41,7 @@ class ColumnFeed:
         self._conn = None
         self._lock = threading.Lock()
         self._busy = False
+        self._cue = False
 
     def start(self) -> None:
         folder = os.path.dirname(self.path)
@@ -82,6 +83,13 @@ class ColumnFeed:
     def observe(self, step) -> None:
         if step.mode in ("confirm", "track", "refine"):
             self._busy = True
+        if step.mode in ("confirm", "refine") and not self._cue:
+            self._cue = True
+            self.send({
+                "t": "fired",
+                "word": step.word or "",
+                "az": None if step.azimuth is None else float(step.azimuth),
+            })
         if step.azimuth is not None:
             self.send({"t": "az", "az": float(step.azimuth), "mode": step.mode or ""})
         if step.phrase is not None and len(step.phrase):
@@ -97,6 +105,7 @@ class ColumnFeed:
             self.send({"t": "pcm", "pcm": base64.b64encode(_pcm(step.live)).decode("ascii")})
 
     def note_listen(self) -> None:
+        self._cue = False
         if not self._busy:
             return
         self._busy = False

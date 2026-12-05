@@ -15,7 +15,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .aec import MicBank
-from .confirm import POST_MS, confirm_pcm
+from .confirm import POST_MS
 from .delay import RefAlign
 from .doa import analysis_block, delay_and_sum, delay_and_sum_fast, estimate
 from .dsp import (
@@ -452,7 +452,9 @@ class Hearing:
         self._wake_until = time.monotonic() + 1.0
         if self.leds_on:
             self.ring_hw.show_wake(self.angles, self.ema if self.ema is not None else [])
-        log.info("Кодовое слово «%s»: держу луч, проверяю сдвиги 0/+40/+80 мс", self.word)
+        n = len(getattr(self.detector, "hit_scores", ()) or ())
+        log.info("Кодовое слово «%s»: %d кадра подряд, дослушиваю хвост %d мс",
+                 self.word, n or 1, POST_MS)
 
     def _confirm(self, x: np.ndarray) -> Step:
         self._got_after += len(x)
@@ -464,17 +466,11 @@ class Hearing:
         mono = delay_and_sum(block, self.delays)
         leveled = self._to16(mono, streaming=False)
         pcm = pcm16(leveled)
-        thr = float(self.detector.threshold(self.word) if self.word else self.detector.threshold())
-        try:
-            ok, scores = confirm_pcm(pcm, self.detector.score_pcm, thr)
-        except Exception:
-            log.exception("проверка сдвигов")
-            ok, scores = False, []
-        if not ok:
-            log.info("Кодовое слово не подтвердилось: %s", ", ".join(f"{s:.2f}" for s in scores))
-            self.release()
-            return Step("listen", scores=tuple(scores), rejected=True, word=self.word)
-        log.info("Кодовое слово подтверждено: %s", ", ".join(f"{s:.2f}" for s in scores))
+        scores = tuple(getattr(self.detector, "hit_scores", ()) or ())
+        if not scores:
+            scores = (float(getattr(self.detector, "score", 0.0) or 0.0),)
+        log.info("Кодовое слово «%s» принято %d кадрами подряд: %s",
+                 self.word, len(scores), ", ".join(f"{s:.2f}" for s in scores))
         self.mode = "track"
         self._track_fill = 0
         self._last_voice = time.monotonic()

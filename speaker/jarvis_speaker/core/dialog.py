@@ -61,6 +61,7 @@ class Dialog:
         self.app = app
         self.wake_norm = WakeNorm()
         self._pending = None
+        self._heard_cue = False
 
     def abort_turn(self, **facts):
         """Связь потеряна или диалог сорван: гасим всё, что связано с ним."""
@@ -323,7 +324,7 @@ class Dialog:
             interrupt = self._own_playback()
             if app.turn is not None and not interrupt:
                 return
-            if not interrupt and not app._can_listen():
+            if not interrupt and not app._can_listen() and not self._heard_cue:
                 log.info("Фраза слуха проигнорирована: колонка в «%s»", app.resolver.state)
                 return
             if interrupt:
@@ -513,13 +514,38 @@ class Dialog:
     # ================= сообщения сервера =================
 
 
+    def cue_heard(self, word: str = "") -> None:
+        """Детектор только что сработал. Кольцо и тон — сразу, фраза приедет следом."""
+        app = self.app
+        with app._lock:
+            if self._heard_cue or app.turn is not None or not app._can_listen():
+                return
+            self._heard_cue = True
+        log.info("Детектор «%s»: слушаю", word or "слово")
+        app.resolver.update(phase="listen")
+        if app.cfg["sounds"].get("wake_ack", True):
+            app.sounds.play("heard", extra_db=HEARD_DB)
+
+    def drop_heard_cue(self) -> None:
+        """Проверка сдвигов не прошла: тон уже был, кольцо возвращаем в покой."""
+        app = self.app
+        with app._lock:
+            cued = self._heard_cue
+            self._heard_cue = False
+            if cued and app.turn is None and app.resolver.facts()["phase"] == "listen":
+                app.resolver.update(phase=None)
+
     def _show_listening(self, word, style, tid, hearing=False):
-        """Кольцо «слушаю» и тихий тон. Запись на сервер уже идёт."""
+        """Кольцо «слушаю». Тон уже сыгран в момент детектора, второй раз не повторяем."""
         app = self.app
         where = " от слуха" if hearing else ""
         log.info("Кодовое слово%s%s%s, диалог %s: сервер слушает",
                  where, f" «{word}»" if word else "", f" ({style})" if style else "", tid)
+        already = self._heard_cue
+        self._heard_cue = False
         app.resolver.update(phase="listen")
+        if already:
+            return
         if app.turn.get("ack", True) and app.cfg["sounds"].get("wake_ack", True):
             app.sounds.play("heard", extra_db=HEARD_DB)
 

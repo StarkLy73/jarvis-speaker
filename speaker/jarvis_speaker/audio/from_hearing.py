@@ -170,9 +170,17 @@ class HearingIn(threading.Thread):
             mic.array.locked = mic.array.azimuth is not None and msg.get("mode") in (
                 "confirm", "track", "refine")
             return
+        if kind == "fired":
+            az = msg.get("az")
+            if az is not None:
+                mic.array.azimuth = float(az)
+                mic.array.locked = True
+            self.app.dialog.cue_heard(str(msg.get("word") or ""))
+            return
         if kind == "release":
             mic.array.release()
             self._rest = b""
+            self.app.dialog.drop_heard_cue()
             return
         if kind == "phrase":
             az = msg.get("az")

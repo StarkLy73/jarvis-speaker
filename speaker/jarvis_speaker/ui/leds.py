@@ -170,10 +170,8 @@ class Ring(RingAnim):
             time.sleep(0.02)
 
     def _listen(self, t):
-        """Отладка направления: вместо дыхания — сектор, откуда пришло слово."""
-        if self.bearing is None:
-            return super()._listen(t)
-        return listen_sector(self.n, self.bearing, self.led_zero_deg, CYAN)
+        """Дыхание «слушаю». Сектор направления его не подменяет."""
+        return super()._listen(t)
 
     def close(self):
         self.set_state("ready", fade=0.3)

@@ -26,7 +26,7 @@ TONES = {
     "net_lost":  [(330, 120), (247, 210)],                  # низкие два тона
     "pairing":   [(880, 60), (0, 60), (880, 60), (0, 60), (880, 60)],
     "ack":       [(1175, 45)],                              # короткий блип
-    "heard":     [(740, 36)],                               # слово сработало, сервер уже слушает
+    "heard":     [(880, 140)],                              # слово сработало, сервер уже слушает
     "error":     [(196, 120), (0, 40), (165, 230)],         # низкий «бзз»
     "muted":     [(440, 80), (330, 120)],
     "done":      [(784, 70), (988, 110)],
@@ -68,8 +68,9 @@ def write_wav(path: Path, pcm: bytes, rate: int = RATE) -> None:
 # тоны относительно полной шкалы. 0.12.0: было 0,6 — на 11 дБ громче речи. Сервер 0.23.0
 # шлёт всё на эталоне −18 LUFS; тон 0,2 — около −16 LUFS (короткий звук на слух тише)
 TONE_LEVEL = 0.2
-# «heard» тише остальных тонов той же громкости: знак, а не ответ
-HEARD_DB = -12.0
+# «heard» чуть тише остальных тонов той же громкости. Сильнее гасить нельзя:
+# на 50% громкости −12 дБ уже тонет в комнате.
+HEARD_DB = -4.0
 
 
 class SoundPlayer:
@@ -113,9 +114,14 @@ class SoundPlayer:
                 time.sleep(duration(name))
                 continue
             try:
-                subprocess.run(["aplay", "-q", "-D", self.device, "-t", "raw",
-                                "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-"],
-                               input=self.pcm(name, extra_db),
-                               timeout=10, stderr=subprocess.DEVNULL)
+                # хвост тишины: короткий тон короче периода ALSA, и aplay закрывается,
+                # не успев его отдать в динамик
+                pcm = self.pcm(name, extra_db) + bytes(int(RATE * 0.25) * 2)
+                r = subprocess.run(["aplay", "-q", "-D", self.device, "-t", "raw",
+                                    "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-"],
+                                   input=pcm, timeout=10, stderr=subprocess.PIPE)
+                if r.returncode != 0:
+                    err = (r.stderr or b"").decode("utf-8", "replace").strip()
+                    log.warning("тон %s не сыгран: %s", name, err or f"код {r.returncode}")
             except Exception as e:
-                log.debug("тон %s не сыгран: %s", name, e)
+                log.warning("тон %s не сыгран: %s", name, e)
