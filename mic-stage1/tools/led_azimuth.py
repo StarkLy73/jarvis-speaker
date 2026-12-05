@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -54,18 +55,25 @@ def power_on() -> None:
 
 
 def write(pixels: list[tuple[int, int, int]]) -> None:
+    import fcntl
     import spidev
 
     power_on()
-    spi = spidev.SpiDev()
-    spi.open(0, 0)
-    spi.max_speed_hz = 4_000_000
-    data = [0x00] * 4
-    for red, green, blue in pixels:
-        data += [0xE0 | BRIGHT, blue, green, red]
-    data += [0xFF] * 8
-    spi.xfer2(data)
-    spi.close()
+    lock = os.open("/tmp/wake-led.lock", os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        spi = spidev.SpiDev()
+        spi.open(0, 0)
+        spi.max_speed_hz = 4_000_000
+        data = [0x00] * 4
+        for red, green, blue in pixels:
+            data += [0xE0 | BRIGHT, blue, green, red]
+        data += [0xFF] * 8
+        spi.xfer2(data)
+        spi.close()
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        os.close(lock)
 
 
 def main() -> int:

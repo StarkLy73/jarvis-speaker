@@ -12,6 +12,7 @@
 // сдвигается одним числом на все каналы, чтобы не стереть разницу прихода.
 // Перед вычитанием микрофон делится на PGA и цифровую громкость канала.
 
+#include "room_beams.hpp"
 #include "speech_sector.hpp"
 #include "spsc_ring.hpp"
 #include "steer.hpp"
@@ -53,6 +54,23 @@ constexpr int kHop = 512;
 constexpr std::size_t kMask = (1U << 18) - 1U; // 5.46 с опоры
 
 std::atomic<bool> g_running{true};
+std::atomic<int> g_speech_led{-1};
+
+void speechLedThread() {
+    int shown = -2;
+    while (g_running.load(std::memory_order_relaxed) || shown != g_speech_led.load()) {
+        const int want = g_speech_led.load(std::memory_order_relaxed);
+        if (want != shown) {
+            const std::string arg = want < 0 ? "off" : std::to_string(want);
+            const std::string cmd =
+                "/usr/bin/python3 /home/jarvis/mic-stage1/tools/led_azimuth.py " + arg + " >/dev/null 2>&1";
+            std::system(cmd.c_str());
+            shown = want;
+        }
+        if (!g_running.load(std::memory_order_relaxed) && shown == want) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+}
 
 void pinCore(int core) {
     cpu_set_t set;
@@ -456,6 +474,7 @@ bool searchLag(Reference& ref, const Hist& hist, int64_t from, int64_t to, int s
 
 void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir, const std::string& capture_dev) {
     pinCore(2);
+    std::thread leds(speechLedThread);
     int wake_drops = 0;
     int wake_fd[2] = {-1, -1};
     std::vector<std::int16_t> hold[2];
@@ -519,6 +538,19 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir, co
     jarvis::SpeechSector sector;
     jarvis::WakeFront wake[jarvis::SpeechSector::kBeams];
     int64_t locked_samples = 0;
+    bool music = false;
+    int music_on = 0;
+    int music_off = 0;
+    jarvis::RoomBeams room;
+    auto publishMode = [&]() {
+        std::ofstream out("/tmp/wake-mode.tmp", std::ios::trunc);
+        if (music) out << "music\n180 200 220 240 260 280 300 320\n";
+        else out << "room\n0 45 90 135 180 225 270 315\n";
+        out.close();
+        std::rename("/tmp/wake-mode.tmp", "/tmp/wake-mode");
+        std::cout << "mode " << (music ? "music" : "room") << '\n';
+    };
+    publishMode();
     jarvis::VoiceSteer steer;
     CaptureGain capture_gain;
     std::string mixer_card = capture_dev;
@@ -607,7 +639,7 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir, co
         snap.close();
         std::remove("/tmp/wake-confirm.req");
         std::ofstream meta("/tmp/wake-snap.meta", std::ios::trunc);
-        meta << sample16 << ' ' << scout << ' ' << azimuth << '\n';
+        meta << sample16 << ' ' << scout << ' ' << azimuth << ' ' << (music ? "music" : "room") << '\n';
         meta.close();
         std::cout << "confirm snap n=" << sample16 << " scout=" << scout << " az=" << azimuth << '\n';
     };
@@ -653,20 +685,49 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir, co
         for (int i = 0; i < kHop; ++i) {
             ref_energy += static_cast<double>(hop_ref[i]) * hop_ref[i];
         }
-        steer.setCaptureState(ref_energy > static_cast<double>(kHop) * 1.0e-8,
-                              bank.adaptingCount(), bank.echoLearned());
+        const bool hot = ref_energy > static_cast<double>(kHop) * 1.0e-6;
+        if (hot) {
+            ++music_on;
+            music_off = 0;
+        } else {
+            ++music_off;
+            music_on = 0;
+        }
+        if (!music && music_on >= 8) {
+            music = true;
+            publishMode();
+        } else if (music && music_off >= 38) {
+            music = false;
+            publishMode();
+        }
+        steer.setCaptureState(music, music ? bank.adaptingCount() : 0, music && bank.echoLearned());
         const auto steer_t0 = std::chrono::steady_clock::now();
         const jarvis::SteerFrame steered = steer.push(residual, beam);
-        if (g_ref.locked.load(std::memory_order_relaxed) != 0) locked_samples += kHop;
-        const bool learning = locked_samples < static_cast<int64_t>(kRate) * 3;
-        float sector_beam[jarvis::SpeechSector::kBeams][kHop];
-        sector.push(residual, sector_beam, learning);
-        if (!learning) bank.listen(true);
-        std::copy(sector_beam[4], sector_beam[4] + kHop, beam);
+        float sector_beam[jarvis::SpeechSector::kBeams][kHop]{};
+        float room_beam[jarvis::RoomBeams::kBeams][kHop]{};
+        if (music) {
+            g_speech_led.store(-1, std::memory_order_relaxed);
+            if (g_ref.locked.load(std::memory_order_relaxed) != 0) locked_samples += kHop;
+            const bool learning = locked_samples < static_cast<int64_t>(kRate) * 3;
+            sector.push(residual, sector_beam, learning);
+            if (!learning) bank.listen(true);
+            std::copy(sector_beam[4], sector_beam[4] + kHop, beam);
+        } else {
+            room.push(residual, room_beam);
+            if (steered.voiced) {
+                int deg = static_cast<int>(std::lround(steered.azimuth_deg / 30.0)) * 30;
+                deg %= 360;
+                if (deg < 0) deg += 360;
+                g_speech_led.store(deg, std::memory_order_relaxed);
+            } else {
+                g_speech_led.store(-1, std::memory_order_relaxed);
+            }
+        }
         {
             std::vector<std::int16_t> ear[jarvis::SpeechSector::kBeams];
             for (int b = 0; b < jarvis::SpeechSector::kBeams; ++b) {
-                wake[b].push(sector_beam[b], hop_ref, kHop, ear[b]);
+                const float* src = music ? sector_beam[b] : room_beam[b];
+                wake[b].push(src, hop_ref, kHop, ear[b]);
             }
             const int count = static_cast<int>(ear[0].size());
             if (count > 0) {
@@ -756,6 +817,7 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir, co
                       << " az=" << sec_az << " conf=" << sec_conf
                       << " adapt=" << bank.adaptingCount()
                       << " listen=" << (bank.listening() ? 1 : 0)
+                      << " mode=" << (music ? "music" : "room")
                       << " sector=" << (sector.frozen() ? 1 : 0)
                       << " wake_drops=" << wake_drops
                       << " steer_ms=" << (sec_steer_us / 1000) << '\n';
@@ -864,6 +926,8 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir, co
         if (found) last_corr = coef;
     }
 
+    g_speech_led.store(-1, std::memory_order_relaxed);
+    leds.join();
     writeWavHeader(mic_wav, kChannels, mic_bytes);
     writeWavHeader(out_wav, kChannels, out_bytes);
     writeWavHeader(beam_wav, 1, beam_bytes);

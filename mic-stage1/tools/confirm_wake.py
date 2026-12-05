@@ -16,6 +16,7 @@ sys.path.insert(0, "/opt/py64/usr/lib/python3.13/site-packages")
 import numpy as np
 
 ANGLES = (180, 200, 220, 240, 260, 280, 300, 320)
+ROOM = (0, 45, 90, 135, 180, 225, 270, 315)
 SNAP = "/tmp/wake-snap.f32"
 META = "/tmp/wake-snap.meta"
 BUSY = "/tmp/wake-confirm.busy"
@@ -75,6 +76,23 @@ def apply_weights(residual, weights):
     return out
 
 
+def das_beams(residual, angles):
+    half = 0.058298 / 2.0
+    pos = np.array([[half, half], [-half, half], [-half, -half], [half, -half]])
+    n = len(residual)
+    grid = np.arange(n)
+    out = []
+    for azimuth in angles:
+        radians = np.deg2rad(azimuth)
+        delay = -(pos[:, 0] * np.cos(radians) + pos[:, 1] * np.sin(radians)) / 343.0 * 48000.0
+        delay = delay.max() - delay
+        acc = np.zeros(n, np.float32)
+        for channel in range(4):
+            acc += np.interp(grid - delay[channel], grid, residual[:, channel], left=0.0, right=0.0)
+        out.append(acc * np.float32(0.25))
+    return out
+
+
 def beam_score(engine, pcm, step):
     engine.reset()
     best = 0.0
@@ -85,20 +103,24 @@ def beam_score(engine, pcm, step):
     return best
 
 
-def analyse(engine, post, step):
+def analyse(engine, post, step, mode):
     raw = np.fromfile(SNAP, dtype="<f4")
     os.remove(SNAP)
     if raw.size != 48000 * 5:
         return 0.0, 0
     frame = raw.reshape(48000, 5)
-    blob = open(WEIGHTS, "rb").read()
-    dims = np.frombuffer(blob[:12], dtype="<i4")
-    coeff = np.frombuffer(blob[12:], dtype="<f4").copy().view(np.complex64)
-    coeff = coeff.reshape(int(dims[0]), int(dims[1]), int(dims[2]))
-    beams = apply_weights(frame[:, :4], coeff)
+    angles = ROOM if mode == "room" else ANGLES
+    if mode == "room":
+        beams = das_beams(frame[:, :4], angles)
+    else:
+        blob = open(WEIGHTS, "rb").read()
+        dims = np.frombuffer(blob[:12], dtype="<i4")
+        coeff = np.frombuffer(blob[12:], dtype="<f4").copy().view(np.complex64)
+        coeff = coeff.reshape(int(dims[0]), int(dims[1]), int(dims[2]))
+        beams = apply_weights(frame[:, :4], coeff)
     ref16 = decimate(frame[:, 4])
     best = 0.0
-    azimuth = ANGLES[0]
+    azimuth = angles[0]
     for index, beam in enumerate(beams):
         mic16 = decimate(beam)
         n = min(len(mic16), len(ref16))
@@ -110,7 +132,7 @@ def analyse(engine, post, step):
         score = beam_score(engine, pcm, step)
         if score > best:
             best = score
-            azimuth = ANGLES[index]
+            azimuth = angles[index]
     return best, azimuth
 
 
@@ -159,16 +181,17 @@ def main() -> None:
         text = open(META, encoding="ascii").read().strip()
         os.remove(META)
         try:
-            if text.startswith("MISS") or not os.path.isfile(WEIGHTS) or not os.path.isfile(SNAP):
+            parts = text.split()
+            mode = parts[3] if len(parts) > 3 else "music"
+            if text.startswith("MISS") or not os.path.isfile(SNAP) or (mode != "room" and not os.path.isfile(WEIGHTS)):
                 print(text or "MISS", flush=True)
                 try:
                     os.remove(SNAP)
                 except OSError:
                     pass
                 continue
-            parts = text.split()
             scout = float(parts[1])
-            score, azimuth = analyse(engine, post, wake.STEP)
+            score, azimuth = analyse(engine, post, wake.STEP, mode)
             print(f"CONFIRM {score:.3f} az={azimuth} scout={scout:.3f}", flush=True)
             if score > scout:
                 flash(azimuth)

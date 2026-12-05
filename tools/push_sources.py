@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = [
     (ROOT / "mic-stage1" / "include" / "subband_aec.hpp", "/home/jarvis/mic-stage1/include/subband_aec.hpp"),
     (ROOT / "mic-stage1" / "include" / "speech_sector.hpp", "/home/jarvis/mic-stage1/include/speech_sector.hpp"),
+    (ROOT / "mic-stage1" / "include" / "room_beams.hpp", "/home/jarvis/mic-stage1/include/room_beams.hpp"),
     (ROOT / "mic-stage1" / "include" / "wake_front.hpp", "/home/jarvis/mic-stage1/include/wake_front.hpp"),
     (ROOT / "mic-stage1" / "src" / "steer_pipeline.cpp", "/home/jarvis/mic-stage1/src/steer_pipeline.cpp"),
     (ROOT / "mic-stage1" / "tools" / "wake_word.py", "/home/jarvis/mic-stage1/tools/wake_word.py"),
