@@ -176,6 +176,71 @@ def check_delay():
     _check(align2.ready and err2 < rate * 0.02, f"длинная задержка {((align2.lag or 0) / rate * 1000):.0f} мс при 400 мс")
 
 
+def check_refine():
+    from .refine import MUSIC_DEG, _das, parse_scout, refine_second
+
+    _check(abs(parse_scout("0.1") - 0.1) < 1e-9, "порог 0.1 читается")
+    rejected = False
+    try:
+        parse_scout(0)
+    except ValueError:
+        rejected = True
+    _check(rejected, "нулевой порог отвергнут")
+    clip = _wave(math.radians(180.0), 48000, 48000, amp=0.2, seed=4)
+    beams = _das(clip, MUSIC_DEG)
+    energy = [float(np.dot(b, b)) for b in beams]
+    deg = MUSIC_DEG[int(np.argmax(energy))]
+    _check(deg == 180, f"луч уточнения смотрит на 180° (сейчас {deg}°)")
+    ref = np.zeros(len(clip), np.float32)
+    score, picked, pcm = refine_second(clip, ref, None, lambda _pcm: 0.4)
+    _check(score == 0.4 and picked in MUSIC_DEG, "уточнение возвращает оценку луча")
+    _check(pcm is not None and len(pcm) > 1000, "уточнение отдаёт секунду слова")
+
+    class Stub:
+        def __init__(self):
+            self.word = "jarvis"
+            self.score = 0.0
+            self.fired = False
+
+        def feed(self, pcm, floor=None):
+            if self.fired:
+                return False
+            self.fired = True
+            self.score = 0.2
+            return True
+
+        def peak_score(self, pcm):
+            return 0.9
+
+        def score_pcm(self, pcm):
+            return 0.9
+
+        def threshold(self, name=None):
+            return 0.5
+
+        def model_window_samples(self):
+            return 16000
+
+        def reset(self):
+            pass
+
+    ear = Hearing(detector=Stub(), leds=False, scout=0.15)
+    hop = 960
+    n = 48000 + hop * 20
+    rng = np.random.default_rng(5)
+    audio = rng.normal(0, 0.01, (n, 4)).astype(np.float32)
+    music = rng.normal(0, 0.05, n).astype(np.float32)
+    phrase = None
+    for i in range(0, n, hop):
+        step = ear.push(audio[i:i + hop], music[i:i + hop])
+        if step.phrase is not None:
+            phrase = step
+            break
+    _check(phrase is not None and phrase.mode == "track", "слабое слово во время музыки открывает фразу")
+    _check(phrase.scores and phrase.scores[0] > 0.2, "фраза принята, потому что оценка выросла")
+    ear.close()
+
+
 def check_paths():
     ear = Hearing(loud=True, leds=False)
     frame = np.zeros((960, 4), np.float32)
@@ -200,6 +265,7 @@ def main():
     check_aec()
     check_delay()
     check_paths()
+    check_refine()
     check_pipeline()
     print("самопроверка пройдена")
     return 0

@@ -174,6 +174,7 @@ class WakeWord:
         self._streak = {n: 0 for n in paths}
         self._steps = 0
         self._block = 0
+        self._floor = None
         if self.ready:
             log.info("Кодовое слово: %s", ", ".join(self.words))
         elif paths and mel is not None and emb is not None:
@@ -199,9 +200,11 @@ class WakeWord:
         if self.engine is not None:
             self.engine.reset()
 
-    def feed(self, pcm: np.ndarray) -> bool:
+    def feed(self, pcm: np.ndarray, floor: float | None = None) -> bool:
+        """floor — порог слабого слова во время музыки. Без него остаётся обычный порог."""
         if not self.ready:
             return False
+        self._floor = None if floor is None else float(floor)
         pcm = np.asarray(pcm, np.int16).reshape(-1)
         self._buf = np.concatenate((self._buf, pcm))
         fired = False
@@ -213,8 +216,35 @@ class WakeWord:
                 continue
             if self._step(chunk):
                 fired = True
-                self._block = 19          # 1,5 с, как при обучении этой модели
+                weak = self._floor is not None and self.score < self.threshold(self.word)
+                self._block = 25 if weak else 19   # слабое: 2 с, обычное: 1,5 с
         return fired
+
+    def peak_score(self, pcm: np.ndarray) -> float:
+        """Лучшая оценка по целому куску, не только по последнему шагу."""
+        if self.engine is None:
+            return self.score_pcm(pcm)
+        name = self.word if self.word in self.engine.models else ""
+        saved = (self.engine._raw.copy(), self.engine._mel_buf.copy(), self.engine._feat.copy())
+        try:
+            self.engine.reset()
+            pcm = np.asarray(pcm, np.int16).reshape(-1)
+            best = 0.0
+            i = 0
+            while i + STEP <= len(pcm):
+                scores = self.engine.process(pcm[i:i + STEP])
+                if name:
+                    sc = float(scores.get(name, 0.0))
+                elif scores:
+                    sc = float(max(scores.values()))
+                else:
+                    sc = 0.0
+                if sc > best:
+                    best = sc
+                i += STEP
+            return best
+        finally:
+            self.engine._raw, self.engine._mel_buf, self.engine._feat = saved
 
     def _step(self, chunk) -> bool:
         scores = self.engine.process(chunk)
@@ -223,7 +253,7 @@ class WakeWord:
             return False
         best = None
         for name, sc in scores.items():
-            thr = self.threshold(name)
+            thr = self._floor if self._floor is not None else self.threshold(name)
             if sc >= thr:
                 self._streak[name] += 1
                 if self._streak[name] >= self.patience and (best is None or sc > best[1]):
@@ -234,7 +264,9 @@ class WakeWord:
             return False
         self.word, self.score = best[0], float(best[1])
         self._streak[self.word] = 0
-        log.info("Кодовое слово «%s»: оценка %.2f", self.word, self.score)
+        weak = self._floor is not None and self.score < self.threshold(self.word)
+        kind = "Слабое слово" if weak else "Кодовое слово"
+        log.info("%s «%s»: оценка %.2f", kind, self.word, self.score)
         return True
 
     def score_pcm(self, pcm: np.ndarray) -> float:
@@ -270,7 +302,7 @@ class LoudWake:
     def reset(self):
         self.run = 0
 
-    def feed(self, pcm: np.ndarray) -> bool:
+    def feed(self, pcm: np.ndarray, floor: float | None = None) -> bool:
         x = np.asarray(pcm).reshape(-1)
         if np.issubdtype(x.dtype, np.integer):
             x = x.astype(np.float32) / 32768.0
@@ -294,6 +326,9 @@ class LoudWake:
             log.info("Отладочное кодовое слово по громкости луча")
             return True
         return False
+
+    def peak_score(self, pcm: np.ndarray) -> float:
+        return self.score_pcm(pcm)
 
     def score_pcm(self, pcm: np.ndarray) -> float:
         x = np.asarray(pcm, np.float32).reshape(-1)

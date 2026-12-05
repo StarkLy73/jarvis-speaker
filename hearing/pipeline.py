@@ -32,6 +32,7 @@ from .dsp import (
 )
 from .geom import angle_diff, arrival_delays, beam_angles, positions
 from .leds import DebugRing
+from .refine import AFTER, LEARN, WINDOW, parse_scout, refine_second
 from .wake import LoudWake, WakeWord
 
 log = logging.getLogger("hearing")
@@ -87,7 +88,7 @@ def _rms(x: np.ndarray) -> float:
 class Hearing:
     def __init__(self, detector=None, leds: bool = True, model_dir=None,
                  names=None, loud: bool = False, pause_s: float = PAUSE_S,
-                 threshold: float = 0.5, patience: int = 1):
+                 threshold: float = 0.5, patience: int = 1, scout: float = 0.1):
         if detector is not None:
             self.detector = detector
         elif loud:
@@ -124,6 +125,12 @@ class Hearing:
         self._down = LinearPhaseDecimator()
         self._down_ref = LinearPhaseDecimator()
         self.echo_ring = ChanRing(self.channels, OUT_RATE * 8)
+        self.raw_ring = ChanRing(self.channels, self.capture_rate * 4)
+        self.ref_ring = ChanRing(1, self.capture_rate * 4)
+        self.scout = parse_scout(scout)
+        self._scout_score = 0.0
+        self._refine_left = 0
+        self._refine_since = 0.0
         self.bank = MicBank(self.channels, OUT_RATE)
         self.align = RefAlign(OUT_RATE)
         self.wake_boost = WakeBoost()
@@ -187,6 +194,13 @@ class Hearing:
         self.wake_boost.gain_db = 0.0
         self._echo_n = 0
         self._probe_down.reset()
+        self.raw_ring.n = 0
+        self.raw_ring.i = 0
+        self.ref_ring.n = 0
+        self.ref_ring.i = 0
+        self._refine_left = 0
+        if self.mode == "refine":
+            self.mode = "listen"
         if self._echo:
             self.echo_ring.n = 0
             self.echo_ring.i = 0
@@ -213,11 +227,17 @@ class Hearing:
     def _push_echo(self, x: np.ndarray, ref) -> Step:
         x = self.hpf(x)
         ref_a = self._fit_ref(ref, len(x))
+        self.raw_ring.write(x)
+        self.ref_ring.write(ref_a.reshape(-1, 1))
         low = self._down.feed(x)
         low_ref = self._down_ref.feed(ref_a)
         n = min(len(low), len(low_ref))
         if n == 0:
-            return Step(self.mode, self.azimuth)
+            if self.mode == "refine":
+                self._refine_left -= len(x)
+                if self._refine_left <= 0:
+                    return self._finish_refine()
+            return Step(self.mode, self.azimuth, word=self.word)
         low = low[-n:]
         low_ref = low_ref[-n:]
         self.ear_mic = pcm16(low.mean(axis=1)).tobytes()
@@ -254,6 +274,11 @@ class Hearing:
         saved = self.ring
         self.ring = self.echo_ring
         try:
+            if self.mode == "refine":
+                self._refine_left -= len(x)
+                if self._refine_left > 0:
+                    return Step("refine", self.azimuth, word=self.word)
+                return self._finish_refine()
             if self.mode == "listen":
                 return self._listen(clean)
             if self.mode == "confirm":
@@ -327,8 +352,68 @@ class Hearing:
             if self.leds_on:
                 self.ring_hw.show_listen()
             return Step("listen", self.azimuth)
+        score = float(getattr(self.detector, "score", 0.0) or 0.0)
+        gate = float(self.detector.threshold(self.word) if self.word else self.detector.threshold())
+        if self._echo and score < gate:
+            self._begin_refine(score)
+            return Step("refine", self.azimuth, word=self.word)
         self._lock_on_word()
         return Step("confirm", self.azimuth, word=self.word)
+
+    def _begin_refine(self, score: float) -> None:
+        self.mode = "refine"
+        self._scout_score = float(score)
+        self._refine_left = AFTER
+        self._refine_since = time.monotonic()
+        self.word = getattr(self.detector, "word", "") or ""
+        log.info(
+            "Слабое слово «%s»: оценка %.2f при пороге %.2f, уточняю секунду",
+            self.word, self._scout_score, self.scout,
+        )
+
+    def _finish_refine(self) -> Step:
+        block = self.raw_ring.latest(LEARN + WINDOW)
+        ref = self.ref_ring.latest(LEARN + WINDOW)
+        ref_m = ref[:, 0] if len(ref) else np.zeros(0, np.float32)
+        if len(block) > WINDOW:
+            noise, clip, ref_clip = block[:-WINDOW], block[-WINDOW:], ref_m[-WINDOW:]
+        else:
+            noise, clip, ref_clip = None, block, ref_m
+        try:
+            score, deg, pcm = refine_second(clip, ref_clip, noise, self._score_clip)
+        except Exception:
+            log.exception("уточнение")
+            score, deg, pcm = 0.0, 0, None
+        log.info(
+            "Уточнение: было %.2f, стало %.2f, луч %s°",
+            self._scout_score, score, deg,
+        )
+        if pcm is None or score <= self._scout_score:
+            log.info("Слабое слово не уточнилось")
+            self._abort_refine()
+            return Step("listen", scores=(score,), rejected=True, word=self.word)
+        azimuth = math.radians(float(deg))
+        delays = arrival_delays(self.pos, azimuth, self.proc_rate)
+        self.delays = np.asarray(delays - delays[0], np.float64)
+        self.azimuth = azimuth
+        self.mode = "track"
+        self._track_fill = 0
+        self._last_voice = time.monotonic()
+        self._wake_until = time.monotonic() + 1.0
+        self._refine_left = 0
+        if self.leds_on:
+            self.ring_hw.show_wake(self.angles, self.ema if self.ema is not None else [])
+        self._paint_track()
+        log.info("Слабое слово подтверждено уточнением, луч %d°", int(deg))
+        return Step("track", self.azimuth, phrase=pcm, scores=(score,), word=self.word)
+
+    def _abort_refine(self) -> None:
+        self._refine_left = 0
+        self.release()
+
+    def _score_clip(self, pcm) -> float:
+        fn = getattr(self.detector, "peak_score", None) or self.detector.score_pcm
+        return float(fn(pcm))
 
     def _feed_wake(self, mono: np.ndarray) -> bool:
         # При музыке детектор получает остаток после эха, поднятый к обычному
@@ -340,7 +425,11 @@ class Hearing:
         if len(out) == 0:
             return False
         try:
-            return bool(self.detector.feed(pcm16(out)))
+            floor = None
+            if self._echo:
+                gate = float(self.detector.threshold(self.word) if self.word else self.detector.threshold())
+                floor = min(self.scout, gate)
+            return bool(self.detector.feed(pcm16(out), floor=floor))
         except Exception:
             log.exception("детектор")
             return False
@@ -424,6 +513,10 @@ class Hearing:
 
     def on_idle(self):
         """Пауза по часам, даже если микрофон завис и новых кадров нет."""
+        if self.mode == "refine" and time.monotonic() - self._refine_since > 1.0:
+            log.info("Уточнение прервано: микрофон замолчал")
+            self._abort_refine()
+            return
         if self._pause_elapsed():
             self._release_pause()
 

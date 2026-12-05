@@ -23,6 +23,7 @@ import numpy as np
 from .pga import Pga, amixer_apply, samples_from_s32
 from .pipeline import Hearing
 from .ref import SpeakerRef
+from .refine import scout_from_env
 
 log = logging.getLogger("hearing.run")
 
@@ -146,10 +147,17 @@ def main(argv=None):
     p.add_argument("--out", default="", help="писать моно 16 кГц подтверждённых фраз в wav")
     p.add_argument("--bus", action="store_true",
                    help="отдать фразу на шину колонки и не трогать регулятор карты")
+    p.add_argument("--scout", type=float, default=None,
+                   help="порог слабого слова во время музыки, от 0 до 1; иначе JARVIS_WAKE_SCOUT или 0.1")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
-    hearing = Hearing(leds=not args.no_leds, model_dir=args.model_dir,
-                      names=args.word, loud=args.loud)
+    try:
+        scout = scout_from_env() if args.scout is None else args.scout
+        hearing = Hearing(leds=not args.no_leds, model_dir=args.model_dir,
+                          names=args.word, loud=args.loud, scout=scout)
+    except ValueError as exc:
+        log.error("%s", exc)
+        return 1
     pga = Pga(lambda db: amixer_apply(db, args.card))
     wav = None
     if args.out:
@@ -171,7 +179,10 @@ def main(argv=None):
     mic = None
     try:
         mic = _Mic(args.device)
-        log.info("Слушаю %s. Кольцо: %s", args.device, "выкл" if args.no_leds else "отладка")
+        log.info(
+            "Слушаю %s. Кольцо: %s. Слабое слово во время музыки от %.2f",
+            args.device, "выкл" if args.no_leds else "отладка", hearing.scout,
+        )
         while True:
             try:
                 raw = mic.frames.get(timeout=0.2)
