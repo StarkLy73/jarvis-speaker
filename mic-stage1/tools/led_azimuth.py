@@ -31,6 +31,17 @@ def gradient(azimuth_deg: float) -> list[tuple[int, int, int]]:
     return pixels[-SHIFT:] + pixels[:-SHIFT]
 
 
+def point(azimuth_deg: float) -> list[tuple[int, int, int]]:
+    """Один яркий светодиод в сторону азимута и два соседних тусклее."""
+    pixels = gradient(azimuth_deg)
+    best = max(range(COUNT), key=lambda index: pixels[index][1])
+    out = [(0, 0, 0)] * COUNT
+    out[best] = (0, 255, 0)
+    out[(best - 1) % COUNT] = (0, 70, 0)
+    out[(best + 1) % COUNT] = (0, 70, 0)
+    return out
+
+
 def power_on() -> None:
     pin = "5"
     for tool, args in (("pinctrl", ["set", pin, "op", "dh"]),
@@ -66,7 +77,7 @@ def main() -> int:
         print("LED_OFF")
         return 0
     degrees = float(sys.argv[1])
-    write(gradient(degrees))
+    write(point(degrees))
     print(f"LED {degrees:.0f}")
     return 0
 

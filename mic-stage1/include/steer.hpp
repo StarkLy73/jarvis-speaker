@@ -10,8 +10,11 @@
 // задержки и луч не двигает. Тишина и тупой пик тоже не двигают: последний
 // уверенный азимут остаётся.
 //
-// Луч — delay-and-sum с дробной задержкой. Скачок больше 40° принимается
-// только со второго подряд согласного окна.
+// Луч — delay-and-sum с дробной задержкой, пока колонка молчит.
+// Пока играет своя музыка, ближние к динамику микрофоны громче на несколько
+// децибел, а голос издалека приходит почти одинаково. Тогда луч — это два
+// самых тихих канала: у них выше отношение голоса к остатку эха.
+// Скачок направления больше 40° принимается только со второго подряд окна.
 
 #pragma once
 
@@ -64,14 +67,21 @@ public:
             measure(frame);
             track(frame);
         }
-        for (int i = 0; i < kHop; ++i) {
-            float sample[kChannels];
-            for (int ch = 0; ch < kChannels; ++ch) sample[ch] = in[ch][i];
-            beam[i] = beam_.push(sample);
+        if (ref_active_) {
+            writeShadow(in, beam);
+        } else {
+            for (int i = 0; i < kHop; ++i) {
+                float sample[kChannels];
+                for (int ch = 0; ch < kChannels; ++ch) sample[ch] = in[ch][i];
+                beam[i] = beam_.push(sample);
+            }
         }
         samples_ += kHop;
         return frame;
     }
+
+    int shadowA() const { return shadow_a_; }
+    int shadowB() const { return shadow_b_; }
 
     int64_t samples() const { return samples_; }
 
@@ -176,6 +186,49 @@ private:
         while (a > kPi) a -= kTwoPi;
         while (a < -kPi) a += kTwoPi;
         return a;
+    }
+
+    // Пол эха по каналам. Всплеск голоса пол не двигает, поэтому выбор
+    // не перескакивает на говорящего в середине слова.
+    void writeShadow(const float in[kChannels][kHop], float* beam) {
+        double power[kChannels];
+        for (int c = 0; c < kChannels; ++c) {
+            double sum = 0.0;
+            for (int i = 0; i < kHop; ++i) {
+                const double s = static_cast<double>(in[c][i]);
+                sum += s * s;
+            }
+            power[c] = sum / static_cast<double>(kHop);
+        }
+        if (shadow_seen_ < 40) {
+            for (int c = 0; c < kChannels; ++c) {
+                if (shadow_seen_ == 0) echo_floor_[c] = std::max(power[c], 1.0e-12);
+                else echo_floor_[c] = 0.8 * echo_floor_[c] + 0.2 * power[c];
+            }
+            ++shadow_seen_;
+        } else {
+            for (int c = 0; c < kChannels; ++c) {
+                if (power[c] < echo_floor_[c] * 1.8) {
+                    echo_floor_[c] = 0.97 * echo_floor_[c] + 0.03 * power[c];
+                }
+            }
+        }
+        int first = 0;
+        int second = 1;
+        if (echo_floor_[second] < echo_floor_[first]) std::swap(first, second);
+        for (int c = 2; c < kChannels; ++c) {
+            if (echo_floor_[c] < echo_floor_[first]) {
+                second = first;
+                first = c;
+            } else if (echo_floor_[c] < echo_floor_[second]) {
+                second = c;
+            }
+        }
+        shadow_a_ = first;
+        shadow_b_ = second;
+        for (int i = 0; i < kHop; ++i) {
+            beam[i] = 0.5f * (in[first][i] + in[second][i]);
+        }
     }
 
     void measure(SteerFrame& frame) {
@@ -394,6 +447,10 @@ private:
     double cand_{0.0};
     int cand_n_{0};
     Beam beam_;
+    double echo_floor_[kChannels]{};
+    int shadow_seen_{0};
+    int shadow_a_{0};
+    int shadow_b_{1};
 };
 
 inline double steerPlaneDelay(int mic, double azimuth) {

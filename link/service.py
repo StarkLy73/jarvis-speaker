@@ -142,6 +142,11 @@ class Service:
             kind = msg.get("type")
             if kind == "shutdown":
                 self._stop = True
+            elif kind == "probe":
+                url = str(msg.get("url") or "")
+                if url and hasattr(self.uplink, "set_probe"):
+                    log.info("Сервер сможет слушать колонку: %s", url)
+                    self.uplink.set_probe(url)
             elif kind == "play_done":
                 play = str(msg.get("play") or "")
                 reason = str(msg.get("reason") or "")

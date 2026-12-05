@@ -81,7 +81,7 @@ class EchoFilter:
             self.Sff = self.Sbb = self.Sdd
             return d, np.zeros(n, np.float32), True
         if not adapt:
-            return ef, yf, True
+            return self._audible(d, ef), yf, True
         z = np.zeros(n, np.float32)
         err = np.fft.rfft(np.concatenate([z, eb]))
         echo = np.fft.rfft(np.concatenate([z, yb]))
@@ -111,7 +111,13 @@ class EchoFilter:
         g = np.fft.irfft((mu / px)[None, :] * np.conj(self.X) * err[None, :], axis=1)
         g[:, n:] = 0
         self.W += np.fft.rfft(g, axis=1).astype(np.complex64)
-        return ef, yf, True
+        return self._audible(d, ef), yf, True
+
+    def _audible(self, d: np.ndarray, e: np.ndarray) -> np.ndarray:
+        """Кадр, который фильтр сделал громче микрофона, наружу не отдаём."""
+        if float(np.dot(e, e)) > float(np.dot(d, d)):
+            return d
+        return e
 
 
 class MicBank:
@@ -125,6 +131,23 @@ class MicBank:
         self.filters = [EchoFilter(parts, self.n, self.rate) for _ in range(self.channels)]
         self._pend = np.zeros((0, self.channels), np.float32)
         self._xref = np.zeros(0, np.float32)
+
+    def reset(self) -> None:
+        self._pend = np.zeros((0, self.channels), np.float32)
+        self._xref = np.zeros(0, np.float32)
+        for flt in self.filters:
+            flt.X[:] = 0
+            flt.W[:] = 0
+            flt.Wf[:] = 0
+            flt.xprev[:] = 0
+            flt.Eh[:] = 0
+            flt.Yh[:] = 0
+            flt.Pey = 0.0
+            flt.Pyy = 1e-12
+            flt.adapted = False
+            flt.ref_seen = 0.0
+            flt.Sff = flt.Sbb = flt.Sdd = 1e-9
+            flt._better = 0
 
     def process(self, mics: np.ndarray, ref: np.ndarray, adapt: bool = True) -> np.ndarray:
         mics = np.asarray(mics, np.float32)

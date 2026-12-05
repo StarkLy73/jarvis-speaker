@@ -139,11 +139,67 @@ def check_aec():
     _check(after < before * 0.25, f"эхо в хвосте ослабло ({10 * math.log10(before / after):.1f} дБ)")
 
 
+def check_delay():
+    rate = 16000
+    from .delay import RefAlign
+
+    rng = np.random.default_rng(4)
+    n = rate * 3
+    ref = rng.normal(0, 0.1, n).astype(np.float32)
+    lag = int(0.2 * rate)
+    mic = np.zeros(n, np.float32)
+    mic[lag:] = 0.7 * ref[:-lag]
+    align = RefAlign(rate)
+    hop = 320
+    for i in range(0, n - hop + 1, hop):
+        align.feed(ref[i:i + hop], mic[i:i + hop])
+    err = abs(align.lag - lag)
+    _check(err < rate * 0.02, f"задержка динамика {align.lag / rate * 1000:.0f} мс при 200 мс")
+    bank = MicBank(1, rate, 80)
+    played = mic
+    delayed = np.concatenate([np.zeros(align.delay, np.float32), ref])[:n]
+    out = []
+    for i in range(0, n - hop + 1, hop):
+        out.append(bank.process(played[i:i + hop, None], delayed[i:i + hop], adapt=True))
+    y = np.concatenate(out, axis=0).reshape(-1)
+    tail = slice(-rate // 5, None)
+    before = float(np.mean(played[tail] ** 2)) + 1e-12
+    after = float(np.mean(y[tail] ** 2)) + 1e-12
+    _check(after < before * 0.35, f"после выравнивания эхо ослабло ({10 * math.log10(before / after):.1f} дБ)")
+    far = int(0.4 * rate)
+    mic2 = np.zeros(n, np.float32)
+    mic2[far:] = 0.7 * ref[:-far]
+    align2 = RefAlign(rate)
+    for i in range(0, n - hop + 1, hop):
+        align2.feed(ref[i:i + hop], mic2[i:i + hop])
+    err2 = abs((align2.lag or 0) - far)
+    _check(align2.ready and err2 < rate * 0.02, f"длинная задержка {((align2.lag or 0) / rate * 1000):.0f} мс при 400 мс")
+
+
+def check_paths():
+    ear = Hearing(loud=True, leds=False)
+    frame = np.zeros((960, 4), np.float32)
+    ear.push(frame)
+    _check(not ear._echo and ear.proc_rate == 48000, "тишина остаётся на 48 кГц без эха")
+    ref = np.random.default_rng(0).normal(0, 0.05, 960).astype(np.float32)
+    ear.push(frame, ref, playing=True)
+    _check(ear._echo and ear.proc_rate == 16000, "звук колонки включает эхо и 16 кГц")
+    ear.mode = "confirm"
+    ear.push(frame)
+    _check(ear._echo and ear.proc_rate == 16000, "начатая проверка не срывается на тихий тракт")
+    ear.release()
+    ear.push(frame)
+    _check(not ear._echo and ear.proc_rate == 48000, "после фразы тишина снова на 48 кГц")
+    ear.close()
+
+
 def main():
     check_direction()
     check_confirm()
     check_leds()
     check_aec()
+    check_delay()
+    check_paths()
     check_pipeline()
     print("самопроверка пройдена")
     return 0

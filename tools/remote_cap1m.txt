@@ -1,0 +1,5 @@
+amixer -c 1 sset PCM 4dB >/dev/null
+rm -rf /home/jarvis/mic-stage1/recordings/wake-1m
+mkdir -p /home/jarvis/mic-stage1/recordings/wake-1m
+/home/jarvis/mic-stage1/build/steer_pipeline hw:0,0 plughw:Headphones /tmp/clips/03.s16 18 /home/jarvis/mic-stage1/recordings/wake-1m
+echo CAPTURE_DONE

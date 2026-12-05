@@ -163,6 +163,7 @@ public:
             for (int k = 0; k < kBins; ++k) weight_[ch][k] = 0.0;
             talk_[ch].reset();
             adapting_[ch] = false;
+            listen_ = false;
             std::fill(hist_mic_[ch], hist_mic_[ch] + kN, 0.0f);
             std::fill(hist_gain_[ch], hist_gain_[ch] + kN, 1.0f);
             std::fill(ola_[ch], ola_[ch] + kN, 0.0f);
@@ -171,6 +172,10 @@ public:
         std::fill(ola_w_, ola_w_ + kN, 0.0f);
         seen_ = 0;
     }
+
+    // Поиск речи останавливает обучение: веса остаются теми, что сошлись на эхе.
+    void listen(bool on) { listen_ = on; }
+    bool listening() const { return listen_; }
 
     bool adapting(int channel) const { return adapting_[channel]; }
 
@@ -288,7 +293,7 @@ private:
             }
 
             const bool freeze = talk_[ch].freeze(mic_power, err_power, echo_power, ref_active);
-            adapting_[ch] = ref_active && !freeze && hold_adapt_ == 0;
+            adapting_[ch] = !listen_ && ref_active && !freeze && hold_adapt_ == 0;
 
             if (adapting_[ch]) {
                 const double floor = 0.01 * peak;
@@ -332,6 +337,7 @@ private:
     std::complex<double> weight_[kChannels][kBins]{};
     DoubleTalk talk_[kChannels]{};
     bool adapting_[kChannels]{};
+    bool listen_{false};
     int seen_{0};
     int hold_adapt_{0};
 };

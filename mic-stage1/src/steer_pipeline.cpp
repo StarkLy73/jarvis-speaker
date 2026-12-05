@@ -12,17 +12,26 @@
 // сдвигается одним числом на все каналы, чтобы не стереть разницу прихода.
 // Перед вычитанием микрофон делится на PGA и цифровую громкость канала.
 
+#include "speech_sector.hpp"
 #include "spsc_ring.hpp"
 #include "steer.hpp"
 #include "subband_aec.hpp"
+#include "wake_front.hpp"
 
 #include <alsa/asoundlib.h>
+
+#include <cerrno>
+#include <cstddef>
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <complex>
 #include <csignal>
+#include <cstdio>
 #include <ctime>
 #include <cstdint>
 #include <cstdlib>
@@ -44,6 +53,13 @@ constexpr int kHop = 512;
 constexpr std::size_t kMask = (1U << 18) - 1U; // 5.46 с опоры
 
 std::atomic<bool> g_running{true};
+
+void pinCore(int core) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(core, &set);
+    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
 
 int64_t monotonicNs() {
     timespec ts{};
@@ -271,6 +287,7 @@ std::atomic<uint64_t> g_cap_xruns{0};
 std::atomic<uint64_t> g_drops{0};
 
 void playbackThread(snd_pcm_t* pcm, const std::string& path) {
+    pinCore(0);
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         std::cerr << "Не открыть опору " << path << '\n';
@@ -324,6 +341,7 @@ void playbackThread(snd_pcm_t* pcm, const std::string& path) {
 }
 
 void captureThread(snd_pcm_t* pcm, SpscRing<CapBlock, 32>& queue) {
+    pinCore(0);
     int64_t index = 0;
     int32_t raw[kPeriod * kChannels];
     while (g_running.load(std::memory_order_relaxed)) {
@@ -437,6 +455,47 @@ bool searchLag(Reference& ref, const Hist& hist, int64_t from, int64_t to, int s
 }
 
 void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir, const std::string& capture_dev) {
+    pinCore(2);
+    int wake_drops = 0;
+    int wake_fd[2] = {-1, -1};
+    std::vector<std::int16_t> hold[2];
+    auto wakeOpen = [&](int index) {
+        if (wake_fd[index] >= 0) return;
+        const char* path = index == 0 ? "/tmp/wake-a.fifo" : "/tmp/wake-b.fifo";
+        wake_fd[index] = open(path, O_WRONLY | O_NONBLOCK);
+        if (wake_fd[index] >= 0) fcntl(wake_fd[index], F_SETPIPE_SZ, 1 << 20);
+    };
+    auto drain = [&](int index) {
+        if (wake_fd[index] < 0) wakeOpen(index);
+        if (wake_fd[index] < 0 || hold[index].empty()) return;
+        const char* bytes = reinterpret_cast<const char*>(hold[index].data());
+        std::size_t left = hold[index].size() * sizeof(std::int16_t);
+        std::size_t sent = 0;
+        while (left > 0) {
+            const ssize_t wrote = write(wake_fd[index], bytes + sent, left);
+            if (wrote < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) ++wake_drops;
+                else {
+                    close(wake_fd[index]);
+                    wake_fd[index] = -1;
+                }
+                break;
+            }
+            sent += static_cast<std::size_t>(wrote);
+            left -= static_cast<std::size_t>(wrote);
+        }
+        if (sent > 0) {
+            hold[index].erase(hold[index].begin(),
+                              hold[index].begin() + static_cast<std::ptrdiff_t>(sent / sizeof(std::int16_t)));
+        }
+        const std::size_t keep = 16000u * 4u;
+        if (hold[index].size() > keep) {
+            std::size_t drop = hold[index].size() - keep;
+            drop -= drop % 4u;
+            hold[index].erase(hold[index].begin(), hold[index].begin() + static_cast<std::ptrdiff_t>(drop));
+            ++wake_drops;
+        }
+    };
     std::ofstream mic_wav(out_dir + "/mic.wav", std::ios::binary | std::ios::trunc);
     std::ofstream out_wav(out_dir + "/residual.wav", std::ios::binary | std::ios::trunc);
     std::ofstream beam_wav(out_dir + "/beam.wav", std::ios::binary | std::ios::trunc);
@@ -457,6 +516,9 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir, co
     sync << std::fixed << std::setprecision(3);
 
     jarvis::SubbandAec bank;
+    jarvis::SpeechSector sector;
+    jarvis::WakeFront wake[jarvis::SpeechSector::kBeams];
+    int64_t locked_samples = 0;
     jarvis::VoiceSteer steer;
     CaptureGain capture_gain;
     std::string mixer_card = capture_dev;
@@ -491,6 +553,64 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir, co
     int relock_done = 0;
     double last_corr = 0.0;
     int64_t processed = 0;
+    bool weights_saved = false;
+    constexpr int kRing = 72000;
+    std::vector<float> ring_res(static_cast<std::size_t>(kRing) * kChannels, 0.0f);
+    std::vector<float> ring_ref(static_cast<std::size_t>(kRing), 0.0f);
+    auto pushRing = [&](const float residual_hop[][kHop], const float* hop_ref) {
+        for (int i = 0; i < kHop; ++i) {
+            const int at = static_cast<int>((processed + i) % kRing);
+            for (unsigned ch = 0; ch < kChannels; ++ch) {
+                ring_res[static_cast<std::size_t>(at) * kChannels + ch] = residual_hop[ch][i];
+            }
+            ring_ref[static_cast<std::size_t>(at)] = hop_ref[i];
+        }
+    };
+    auto serveConfirm = [&]() {
+        std::ifstream req("/tmp/wake-confirm.req");
+        if (!req) return;
+        long long sample16 = 0;
+        double scout = 0.0;
+        int azimuth = 0;
+        if (!(req >> sample16 >> scout >> azimuth)) return;
+        req.close();
+        const int lag = wake[0].lagSamples();
+        if (lag < 0) return;
+        const long long at = sample16 * 3 + static_cast<long long>(lag + 384) * 3 + 256 + 48;
+        const long long start = at - 38400;
+        const long long end = start + 48000;
+        if (start < 0) {
+            std::remove("/tmp/wake-confirm.req");
+            std::ofstream meta("/tmp/wake-snap.meta", std::ios::trunc);
+            meta << "MISS early\n";
+            std::cout << "confirm miss early\n";
+            return;
+        }
+        if (end > processed) return;
+        if (start <= processed - kRing) {
+            std::remove("/tmp/wake-confirm.req");
+            std::ofstream meta("/tmp/wake-snap.meta", std::ios::trunc);
+            meta << "MISS late\n";
+            std::cout << "confirm miss late\n";
+            return;
+        }
+        std::ofstream snap("/tmp/wake-snap.f32", std::ios::binary | std::ios::trunc);
+        for (long long i = start; i < end; ++i) {
+            const int slot = static_cast<int>(i % kRing);
+            float frame[5];
+            for (unsigned ch = 0; ch < kChannels; ++ch) {
+                frame[ch] = ring_res[static_cast<std::size_t>(slot) * kChannels + ch];
+            }
+            frame[4] = ring_ref[static_cast<std::size_t>(slot)];
+            snap.write(reinterpret_cast<const char*>(frame), sizeof(frame));
+        }
+        snap.close();
+        std::remove("/tmp/wake-confirm.req");
+        std::ofstream meta("/tmp/wake-snap.meta", std::ios::trunc);
+        meta << sample16 << ' ' << scout << ' ' << azimuth << '\n';
+        meta.close();
+        std::cout << "confirm snap n=" << sample16 << " scout=" << scout << " az=" << azimuth << '\n';
+    };
 
     auto flush_hop = [&](const float hop_mic[][kHop], const float* hop_ref, bool aligned) {
         float residual[kChannels][kHop];
@@ -537,6 +657,32 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir, co
                               bank.adaptingCount(), bank.echoLearned());
         const auto steer_t0 = std::chrono::steady_clock::now();
         const jarvis::SteerFrame steered = steer.push(residual, beam);
+        if (g_ref.locked.load(std::memory_order_relaxed) != 0) locked_samples += kHop;
+        const bool learning = locked_samples < static_cast<int64_t>(kRate) * 3;
+        float sector_beam[jarvis::SpeechSector::kBeams][kHop];
+        sector.push(residual, sector_beam, learning);
+        if (!learning) bank.listen(true);
+        std::copy(sector_beam[4], sector_beam[4] + kHop, beam);
+        {
+            std::vector<std::int16_t> ear[jarvis::SpeechSector::kBeams];
+            for (int b = 0; b < jarvis::SpeechSector::kBeams; ++b) {
+                wake[b].push(sector_beam[b], hop_ref, kHop, ear[b]);
+            }
+            const int count = static_cast<int>(ear[0].size());
+            if (count > 0) {
+                for (int group = 0; group < 2; ++group) {
+                    for (int i = 0; i < count; ++i) {
+                        for (int b = 0; b < 4; ++b) {
+                            const int beam_i = group * 4 + b;
+                            const std::int16_t sample = i < static_cast<int>(ear[beam_i].size())
+                                ? ear[beam_i][static_cast<std::size_t>(i)] : static_cast<std::int16_t>(0);
+                            hold[group].push_back(sample);
+                        }
+                    }
+                    drain(group);
+                }
+            }
+        }
         sec_steer_us += std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - steer_t0)
                             .count();
@@ -580,7 +726,13 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir, co
         out_bytes += sizeof(interleaved);
         beam_bytes += sizeof(beam32);
         sec_samples += kHop;
+        pushRing(residual, hop_ref);
         processed += kHop;
+        if (sector.frozen() && !weights_saved) {
+            weights_saved = sector.writeWeights("/tmp/wake-mvdr.bin");
+            if (weights_saved) std::cout << "mvdr_weights saved\n";
+        }
+        serveConfirm();
         if (sec_samples >= static_cast<int>(kRate)) {
             const ClockSnap s = g_ref.readSnap();
             const int64_t alsa_delay = s.written - s.dac_frame;
@@ -603,6 +755,9 @@ void processThread(SpscRing<CapBlock, 32>& queue, const std::string& out_dir, co
                       << " voiced=" << sec_voiced << "/" << sec_frames
                       << " az=" << sec_az << " conf=" << sec_conf
                       << " adapt=" << bank.adaptingCount()
+                      << " listen=" << (bank.listening() ? 1 : 0)
+                      << " sector=" << (sector.frozen() ? 1 : 0)
+                      << " wake_drops=" << wake_drops
                       << " steer_ms=" << (sec_steer_us / 1000) << '\n';
             sync.flush();
             doa.flush();

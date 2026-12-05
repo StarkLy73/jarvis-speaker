@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import fcntl
 import logging
 import math
 import os
@@ -158,9 +159,20 @@ class DebugRing:
         self.count = int(count)
         self._fd = None
         self._spi = None
+        self._lock_fd = None
         self.mode = ""
         self._wake_px = None
         if not self.enabled:
+            return
+        try:
+            self._lock_fd = os.open("/tmp/jarvis-led.lock", os.O_CREAT | os.O_RDWR, 0o644)
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if self._lock_fd is not None:
+                os.close(self._lock_fd)
+                self._lock_fd = None
+            log.info("Кольцо занято другой программой, сектор не трогаю")
+            self.enabled = False
             return
         _power_on()
         try:
@@ -192,6 +204,13 @@ class DebugRing:
         if self._fd is not None:
             os.close(self._fd)
             self._fd = None
+        if self._lock_fd is not None:
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
 
     def show_listen(self):
         if self.mode == "listen":

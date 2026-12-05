@@ -7,6 +7,7 @@
   * автопереход wake -> listen убран: состоянием управляет StatusResolver;
   * без железа (нет spidev или simulate=True) кольцо работает «вхолостую».
 """
+import fcntl
 import logging
 import math
 import os
@@ -113,6 +114,17 @@ class Ring(RingAnim):
         self.bearing_fn = None
         self.led_zero_deg = 0.0
 
+        self._lock_fd = None
+        if not simulate:
+            try:
+                self._lock_fd = os.open("/tmp/jarvis-led.lock", os.O_CREAT | os.O_RDWR, 0o644)
+                fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                log.info("Кольцо занято другой программой, сектор не трогаю")
+                if self._lock_fd is not None:
+                    os.close(self._lock_fd)
+                    self._lock_fd = None
+                simulate = True
         if not simulate:
             take_over_from_bootanim()
             try:

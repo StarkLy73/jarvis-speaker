@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -388,9 +389,17 @@ int main(void) {
     signal(SIGINT, on_stop);
     signal(SIGTERM, on_stop);
 
-    spi = open("/dev/spidev0.0", O_WRONLY);
-    if (spi < 0)
-        perror("spidev");
+    int led_lock = open("/tmp/jarvis-led.lock", O_CREAT | O_RDWR, 0644);
+    if (led_lock < 0 || flock(led_lock, LOCK_EX | LOCK_NB) < 0) {
+        fprintf(stderr, "Кольцо уже занято другой программой, сектор не трогаю\n");
+        spi = -1;
+        if (led_lock >= 0)
+            close(led_lock);
+    } else {
+        spi = open("/dev/spidev0.0", O_WRONLY);
+        if (spi < 0)
+            perror("spidev");
+    }
     if (!fft_ok()) {
         fprintf(stderr, "проверка FFT не сошлась\n");
         return 1;

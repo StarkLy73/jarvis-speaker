@@ -73,6 +73,8 @@ class JarvisUplink:
         self.turn: dict | None = None
         self.playing = ""
         self.ready = False
+        self.probe_url = ""
+        self.training = False
         self._ws: WebSocket | None = None
         self._send_lock = threading.Lock()
         self._stop = threading.Event()
@@ -109,6 +111,11 @@ class JarvisUplink:
         if reason in ("stop", "error"):
             fields["aborted"] = True
         self._send_text(proto.dumps("playback_done", **fields))
+
+    def set_probe(self, url: str) -> None:
+        self.probe_url = str(url or "")
+        if self.training and self.probe_url:
+            self._send_training()
 
     def report(self, msg: dict) -> None:
         log.info("Статус модуля остаётся на колонке: %s", msg.get("state"))
@@ -196,6 +203,7 @@ class JarvisUplink:
                 "volume": "speaker",
                 "leds": 12,
                 "media_abort": 1,
+                "training": 1,
             },
         }
         token = self.identity.token()
@@ -236,6 +244,8 @@ class JarvisUplink:
                 self.ready = True
                 log.info("Сервер принял колонку")
                 self._send_turn()
+                if self.training:
+                    self._send_training()
             elif kind == "pending":
                 answered = True
                 log.info(
@@ -277,8 +287,23 @@ class JarvisUplink:
             self.playing = ""
         elif kind == "turn_end":
             log.info("Диалог закрыт сервером: %s", msg.get("reason") or "")
+        elif kind == "command" and msg.get("name") == "training":
+            self.training = bool(msg.get("on", True))
+            log.info(
+                "Прослушивание %s%s",
+                "включено" if self.training else "выключено",
+                f": {self.probe_url}" if self.training and self.probe_url else "",
+            )
+            self._send_training()
         else:
             log.debug("Сообщение сервера %s", kind)
+
+    def _send_training(self) -> None:
+        data = {"on": self.training}
+        if self.training and self.probe_url:
+            data["url"] = self.probe_url
+            data["port"] = 8770
+        self._send_text(proto.dumps("event", name="training", data=data))
 
     def _heartbeat(self) -> None:
         while not self._stop.wait(10):

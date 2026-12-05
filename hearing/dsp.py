@@ -181,6 +181,44 @@ def dbfs(x: np.ndarray) -> float:
     return 10.0 * math.log10(ms + 1e-20) if ms > 0 else -100.0
 
 
+class WakeBoost:
+    """Копия для детектора, пока играет колонка.
+
+    После эха слово тише обычного. Модель получает кадр, поднятый к −20 дБ,
+    не больше чем на 36 дБ и не из тишины. Пик кадра выше −3 дБ не задирается.
+    """
+
+    def __init__(self, target_db: float = -20.0, max_db: float = 36.0, quiet_db: float = -60.0):
+        self.target = float(target_db)
+        self.max_db = float(max_db)
+        self.quiet = float(quiet_db)
+        self.level = -80.0
+        self.gain_db = 0.0
+
+    def apply(self, x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, np.float32).reshape(-1)
+        db = dbfs(x)
+        if db > self.level:
+            self.level = 0.45 * self.level + 0.55 * db
+        else:
+            self.level = 0.8 * self.level + 0.2 * db
+        if self.level > self.quiet:
+            want = min(self.max_db, max(0.0, self.target - self.level))
+        else:
+            want = 0.0
+        step = 0.55 if want > self.gain_db else 0.25
+        self.gain_db += (want - self.gain_db) * step
+        gain_db = self.gain_db
+        peak = float(np.max(np.abs(x))) if len(x) else 0.0
+        if peak > 1e-6:
+            room = -3.0 - 20.0 * math.log10(peak)
+            if room < gain_db:
+                gain_db = max(0.0, room)
+        if gain_db < 0.5:
+            return x
+        return x * np.float32(10 ** (gain_db / 20.0))
+
+
 class MonoNorm:
     """Один скаляр на моно 16 кГц. Задержек не двигает."""
 

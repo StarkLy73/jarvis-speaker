@@ -14,7 +14,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .aec import MicBank
 from .confirm import POST_MS, confirm_pcm
+from .delay import RefAlign
 from .doa import analysis_block, delay_and_sum, delay_and_sum_fast, estimate
 from .dsp import (
     CAPTURE_RATE,
@@ -23,6 +25,8 @@ from .dsp import (
     CommonHPF,
     LinearPhaseDecimator,
     MonoNorm,
+    WakeBoost,
+    dbfs,
     decimate_block,
     pcm16,
 )
@@ -115,6 +119,18 @@ class Hearing:
         self._wake_until = 0.0
         self.speech = _Speech()
         self.word = ""
+        self._echo = False
+        self._last_voiced = False
+        self._down = LinearPhaseDecimator()
+        self._down_ref = LinearPhaseDecimator()
+        self.echo_ring = ChanRing(self.channels, OUT_RATE * 8)
+        self.bank = MicBank(self.channels, OUT_RATE)
+        self.align = RefAlign(OUT_RATE)
+        self.wake_boost = WakeBoost()
+        self._echo_n = 0
+        self._probe_down = LinearPhaseDecimator()
+        self.ear_mic = b""
+        self.ear_heard = b""
         if self.leds_on:
             self.ring_hw.show_listen()
 
@@ -141,18 +157,122 @@ class Hearing:
         log.info("Луч отпущен")
 
     def push(self, mics, ref=None, playing: bool = False) -> Step:
-        """Кадр (отсчёты, 4) float −1..1 или int32 S32_LE. Всегда 48 кГц, без эха."""
-        del ref, playing
+        """Кадр (отсчёты, 4), захват всегда 48 кГц.
+
+        Колонка молчит — этот тракт, 48 кГц, без эха.
+        Из колонки идёт звук — четыре канала на 16 кГц, затем эхо, затем направление.
+        Уже начатая фраза доигрывает в том режиме, в котором началась.
+        """
         x = self._float(mics)
         if x.ndim != 2 or x.shape[1] != self.channels or len(x) == 0:
             return Step(self.mode, self.azimuth)
+        want = bool(playing) or ref is not None
+        if self.mode == "listen" and want != self._echo:
+            self._switch(want)
+        if self._echo:
+            return self._push_echo(x, ref)
+        return self._push_quiet(x)
+
+    def _switch(self, echo: bool) -> None:
+        self._echo = bool(echo)
+        self.proc_rate = OUT_RATE if self._echo else CAPTURE_RATE
+        self.ema = None
+        self._last_voiced = False
+        self.speech.reset()
+        self.decim.reset()
+        self._down.reset()
+        self._down_ref.reset()
+        self.align.reset()
+        self.wake_boost.level = -80.0
+        self.wake_boost.gain_db = 0.0
+        self._echo_n = 0
+        self._probe_down.reset()
+        if self._echo:
+            self.echo_ring.n = 0
+            self.echo_ring.i = 0
+        else:
+            self.ring.n = 0
+            self.ring.i = 0
+        try:
+            self.detector.reset()
+        except Exception:
+            log.exception("сброс детектора")
+        log.info("Слух: %s", "эхо, микрофоны 16 кГц" if self._echo else "тишина, микрофоны 48 кГц")
+
+    def _push_quiet(self, x: np.ndarray) -> Step:
         x = self.hpf(x)
+        self.ear_mic = pcm16(self._probe_down.feed(x.mean(axis=1))).tobytes()
+        self.ear_heard = self.ear_mic
         self.ring.write(x)
         if self.mode == "listen":
             return self._listen(x)
         if self.mode == "confirm":
             return self._confirm(x)
         return self._track(x)
+
+    def _push_echo(self, x: np.ndarray, ref) -> Step:
+        x = self.hpf(x)
+        ref_a = self._fit_ref(ref, len(x))
+        low = self._down.feed(x)
+        low_ref = self._down_ref.feed(ref_a)
+        n = min(len(low), len(low_ref))
+        if n == 0:
+            return Step(self.mode, self.azimuth)
+        low = low[-n:]
+        low_ref = low_ref[-n:]
+        self.ear_mic = pcm16(low.mean(axis=1)).tobytes()
+        ch = int(np.argmax(np.sum(low * low, axis=0)))
+        aligned, jumped = self.align.feed(low_ref, low[:, ch])
+        if jumped:
+            self.bank.reset()
+            log.info(
+                "Эхо: задержка динамика %d мс",
+                int(self.align.lag * 1000 / OUT_RATE),
+            )
+        # Пока задержка не найдена, фильтр вычитал бы не тот кусок и портил слово.
+        # Музыка громкая и похожа на речь: обучение из-за этого не глушим.
+        if self.align.ready:
+            clean = self.bank.process(low, aligned, adapt=self.mode == "listen")
+        else:
+            clean = low
+        self._echo_n += 1
+        if self._echo_n % 100 == 0:
+            mic_db = dbfs(low[:, ch])
+            out_db = dbfs(clean[:, ch])
+            if self.align.ready:
+                log.info(
+                    "Эхо: задержка %d мс, музыка тише на %.0f дБ, детектору +%.0f дБ",
+                    int(self.align.lag * 1000 / OUT_RATE),
+                    mic_db - out_db,
+                    self.wake_boost.gain_db,
+                )
+            else:
+                log.info("Эхо: ещё ищу задержку динамика")
+        self.proc_rate = OUT_RATE
+        self.ear_heard = pcm16(clean.mean(axis=1)).tobytes()
+        self.echo_ring.write(clean)
+        saved = self.ring
+        self.ring = self.echo_ring
+        try:
+            if self.mode == "listen":
+                return self._listen(clean)
+            if self.mode == "confirm":
+                return self._confirm(clean)
+            return self._track(clean)
+        finally:
+            self.ring = saved
+
+    def _fit_ref(self, ref, n: int) -> np.ndarray:
+        if ref is None:
+            return np.zeros(n, np.float32)
+        got = np.asarray(ref, np.float32).reshape(-1)
+        if len(got) == n:
+            return got
+        if len(got) > n:
+            return got[-n:]
+        out = np.zeros(n, np.float32)
+        out[-len(got):] = got
+        return out
 
     def _float(self, mics) -> np.ndarray:
         x = np.asarray(mics)
@@ -201,7 +321,7 @@ class Hearing:
         self.delays = np.asarray(geom - geom[0], np.float64)
         self.azimuth = float(self.angles[self.beam])
         mono = self._mono(self.delays, n)
-        self.speech.voiced(_rms(mono))
+        self._last_voiced = self.speech.voiced(_rms(mono))
         heard = self._feed_wake(mono)
         if not heard:
             if self.leds_on:
@@ -211,7 +331,12 @@ class Hearing:
         return Step("confirm", self.azimuth, word=self.word)
 
     def _feed_wake(self, mono: np.ndarray) -> bool:
-        out = self._to16(mono, streaming=True)
+        # При музыке детектор получает остаток после эха, поднятый к обычному
+        # уровню слова. Общий нормализатор здесь режет и голос, и остаток вместе.
+        if self._echo:
+            out = self.wake_boost.apply(np.asarray(mono, np.float32).reshape(-1))
+        else:
+            out = self._to16(mono, streaming=True)
         if len(out) == 0:
             return False
         try:

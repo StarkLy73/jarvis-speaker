@@ -20,12 +20,25 @@ import wave
 
 import numpy as np
 
-from .pipeline import Hearing
 from .pga import Pga, amixer_apply, samples_from_s32
+from .pipeline import Hearing
+from .ref import SpeakerRef
 
 log = logging.getLogger("hearing.run")
 
 DEVICE = "hw:seeed4micvoicec,0"
+
+
+def _ref_path() -> str:
+    env = os.environ.get("JARVIS_REF", "")
+    if env:
+        return env
+    default = "/home/jarvis/hearing-fw/test_music/ref.fifo"
+    if os.path.exists(default):
+        return default
+    return ""
+
+
 RATE = 48000
 CHANNELS = 4
 CHUNK = 960                 # 20 мс
@@ -144,11 +157,17 @@ def main(argv=None):
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(16000)
+    speaker = SpeakerRef(_ref_path())
+    from .probe import Probe
+    probe = Probe()
+    probe.start()
     edge = None
     if args.bus:
         from .edge import Edge
         edge = Edge()
         edge.start()
+        if probe.url:
+            edge.client.send("link", "probe", url=probe.url, port=probe.port)
     mic = None
     try:
         mic = _Mic(args.device)
@@ -163,7 +182,9 @@ def main(argv=None):
                 continue
             samples, peak = samples_from_s32(raw, CHANNELS)
             pga.observe(peak)
-            step = hearing.push(samples)
+            step = hearing.push(samples, speaker.take(len(samples)))
+            probe.push("mic", hearing.ear_mic)
+            probe.push("heard", hearing.ear_heard)
             if edge is not None:
                 if edge.observe(step) == "release":
                     hearing.release()
@@ -182,6 +203,8 @@ def main(argv=None):
     except KeyboardInterrupt:
         log.info("Стоп")
     finally:
+        probe.close()
+        speaker.close()
         if mic is not None:
             mic.close()
         if edge is not None:
