@@ -554,7 +554,15 @@ class Hearing:
         log.info("Кодовое слово «%s»: %d кадра подряд, дослушиваю хвост %d мс",
                  self.word, n or 1, POST_MS)
 
+    def _watch_score(self, x: np.ndarray) -> None:
+        """После слова модель считается дальше: график не стоит на оценке срабатывания.
+
+        Новое слово отсюда не открывается, даже если детектор снова ответил.
+        """
+        self._feed_wake(self._mono(self.delays, len(x)))
+
     def _confirm(self, x: np.ndarray) -> Step:
+        self._watch_score(x)
         self._got_after += len(x)
         if self._got_after < self._post_need:
             return Step("confirm", self.azimuth, word=self.word)
@@ -581,6 +589,7 @@ class Hearing:
         return Step("track", self.azimuth, phrase=pcm, scores=tuple(scores), word=self.word)
 
     def _track(self, x: np.ndarray) -> Step:
+        self._watch_score(x)
         mono = self._mono(self.delays, len(x))
         voiced = self.speech.voiced(_rms(mono))
         now = time.monotonic()
@@ -654,11 +663,7 @@ class Hearing:
         self.trace.note_score(float(getattr(det, "live", 0.0) or 0.0), self._az_deg())
 
     def _trace_live(self) -> None:
-        """Оценка и азимут пишутся и после слова: проверка, уточнение, слежение.
-
-        Детектор после срабатывания на время замолкает, поэтому страница
-        раньше замирала. Здесь точка ставится по часам, без нового прогона модели.
-        """
+        """Оценка и азимут пишутся и после слова: проверка, уточнение, слежение."""
         now = time.monotonic()
         if now - self._trace_at < 0.1:
             return

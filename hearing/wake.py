@@ -226,7 +226,10 @@ class WakeWord:
             chunk, self._buf = self._buf[:STEP], self._buf[STEP:]
             if self._block > 0:
                 self._block -= 1
-                self.engine.process(chunk)
+                scores = self.engine.process(chunk)
+                if scores:
+                    self.live = float(max(scores.values()))
+                    self.live_at = time.monotonic()
                 continue
             if self._step(chunk):
                 fired = True

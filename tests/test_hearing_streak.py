@@ -62,6 +62,17 @@ def test_two_frames_do_not_fire_and_a_gap_resets():
     assert 0 < ear.hit_t0 <= ear.hit_at
 
 
+def test_after_the_hit_the_score_follows_the_model():
+    scores = [0.1] * WARMUP_STEPS + [0.6, 0.7, 0.8, 0.2, 0.05]
+    ear = detector(scores)
+    assert push(ear, WARMUP_STEPS + 3) is True
+    assert ear.live == 0.8
+    assert push(ear, 1) is False
+    assert ear.live == 0.2
+    assert push(ear, 1) is False
+    assert ear.live == 0.05
+
+
 def test_three_frames_fire_once():
     scores = [0.1] * WARMUP_STEPS + [0.6, 0.7, 0.8, 0.9]
     ear = detector(scores, patience=2)
@@ -76,5 +87,6 @@ def test_three_frames_fire_once():
 if __name__ == "__main__":
     test_patience_is_never_below_three()
     test_two_frames_do_not_fire_and_a_gap_resets()
+    test_after_the_hit_the_score_follows_the_model()
     test_three_frames_fire_once()
     print("ok")

@@ -44,11 +44,13 @@ class EchoFilter:
         self._better = 0
         self.double_talk = False
         self._dt_hold = 0
+        self._dt_arm = 0
         self.updates = 0
         self.ref_env = 0.0
         self.Sout = 1e-9
         self.Smic = 1e-9
         self.quiet_ref = False
+        self.scale = 0.0
 
     def park(self) -> None:
         """Опора замолчала: спектры сбросить, импульс комнаты оставить."""
@@ -57,6 +59,7 @@ class EchoFilter:
         self._better = 0
         self.double_talk = False
         self._dt_hold = 0
+        self._dt_arm = 0
 
     def process(self, d: np.ndarray, x: np.ndarray, adapt: bool = True):
         """Блок микрофона и опоры → (остаток, оценка эха, была ли опора)."""
@@ -75,6 +78,7 @@ class EchoFilter:
         if not loud and not history:
             self.double_talk = False
             self._dt_hold = 0
+            self._dt_arm = 0
             self.quiet_ref = False
             self._note_out(d, d)
             return d, np.zeros(n, np.float32), False
@@ -90,24 +94,25 @@ class EchoFilter:
         self.Sdd = (1 - a) * self.Sdd + a * float(np.dot(d, d))
         # Тихий провал музыки: модель, снятая на громком, легко перечитается.
         # Шаг там не делаем. Вычитание ниже само уменьшит оценку, если она слишком большая.
+        # В динамик идёт только рабочий фильтр. Фоновый учится быстро,
+        # но подменяет рабочий лишь когда несколько кадров подряд он явно лучше.
+        # Один удачный кадр настройку не переписывает.
         if self.Sbb < 0.85 * self.Sff and self.Sbb < self.Sdd and not self.quiet_ref:
             self._better += 1
-            if self._better >= 2:
+            if self._better >= 3:
                 self.Wf = self.W.copy()
                 self.Sff = self.Sbb
                 self._better = 0
-                ef, yf = eb, yb
+                yf = yb
         else:
             self._better = 0
             if self.Sbb > 6 * self.Sff and self.Sbb > 1.5 * self.Sdd:
                 self.W = self.Wf.copy()
                 self.Sbb = self.Sff
-        use_b = float(np.dot(eb, eb)) + 1e-12 < float(np.dot(ef, ef))
-        e_out, y_out = (eb, yb) if use_b else (ef, yf)
         self._talk(d, yf)
-        heard = self._project(d, y_out)
+        heard = self._project(d, yf)
         if not adapt or not loud or self.double_talk or self.quiet_ref:
-            return heard, y_out, loud or history
+            return heard, yf, loud or history
         z = np.zeros(n, np.float32)
         err = np.fft.rfft(np.concatenate([z, eb]))
         echo = np.fft.rfft(np.concatenate([z, yb]))
@@ -133,9 +138,10 @@ class EchoFilter:
         px = np.maximum(px, floor)
         if self.Sff < 0.5 * self.Sdd and self.ref_seen > 0.2:
             self.adapted = True
-        if self.adapted:
-            # Небольшой пол на громкой опоре, чтобы остаток продолжал убывать.
-            # На слабых частотах mu всё равно обнуляется ниже.
+        if self.adapted and self.Sff < 0.15 * self.Sdd:
+            # Уже хорошо вычитаем: шаг маленький, чтобы не раскачать рабочий фильтр.
+            mu = np.minimum(0.2, 0.02 + 0.35 * self.leak * y2 / (e2 + 1e-9)).astype(np.float32)
+        elif self.adapted:
             mu = np.minimum(self.MU_MAX, 0.06 + self.leak * y2 / (e2 + 1e-9)).astype(np.float32)
         else:
             mu = np.full(n + 1, self.MU_FAST, np.float32)
@@ -144,7 +150,7 @@ class EchoFilter:
         g[:, n:] = 0
         self.W += np.fft.rfft(g, axis=1).astype(np.complex64)
         self.updates += 1
-        return heard, y_out, True
+        return heard, yf, True
 
     def _follow_ref(self, xe: float) -> None:
         """Огибающая опоры: громкое запоминается сразу, тишина отпускает около секунды."""
@@ -165,10 +171,19 @@ class EchoFilter:
         ye = float(np.dot(y, y))
         de = float(np.dot(d, d))
         if ye < 1e-8 * max(de, 1e-12):
+            raw = 0.0
+        else:
+            raw = min(1.0, max(0.0, float(np.dot(d, y)) / ye))
+        # Вверх быстро, вниз плавно. Резкий сброс доли в ноль как раз рисовал
+        # пики до 19 дБ и провалы: один непохожий кадр возвращал всю музыку.
+        if raw >= self.scale:
+            self.scale += 0.6 * (raw - self.scale)
+        else:
+            self.scale += 0.25 * (raw - self.scale)
+        if self.scale <= 1e-4:
             out = d
         else:
-            scale = min(1.0, max(0.0, float(np.dot(d, y)) / ye))
-            out = d - np.float32(scale) * y
+            out = d - np.float32(self.scale) * y
         self._note_out(d, out)
         return out
 
@@ -182,7 +197,9 @@ class EchoFilter:
         de = float(np.dot(d, d))
         ye = float(np.dot(y, y))
         hold = False
-        if ye > 0.02 * de and de > 4.0 * ye and ye > 1e-10:
+        # Пока рабочий фильтр ещё не держит эхо, «двойной разговор» — это просто
+        # слабая оценка. Заморозка в этот момент оставляет подавление на нуле.
+        if self.adapted and ye > 0.02 * de and de > 4.0 * ye and ye > 1e-10:
             corr = float(np.dot(d, y)) / math.sqrt(de * ye)
             hold = corr < 0.35
         if hold:
@@ -232,6 +249,8 @@ class MicBank:
             flt._better = 0
             flt.double_talk = False
             flt._dt_hold = 0
+            flt._dt_arm = 0
+            flt.scale = 0.0
             flt.updates = 0
             flt.Pey = 0.0
             flt.Pyy = 1e-12

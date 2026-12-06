@@ -88,6 +88,30 @@ def _ear():
     return ear
 
 
+def test_tracking_asks_the_detector_again():
+    ear = _ear()
+    seen = []
+
+    def feed(pcm, floor=None):
+        seen.append(len(pcm))
+        ear.detector.live = 0.07
+        return True
+
+    ear.detector.feed = feed
+    try:
+        ear.mode = "track"
+        ear._last_voice = time.monotonic()
+        ear.detector.live = 0.93
+        ear.push(np.zeros((960, 4), np.float32))
+        assert ear.mode == "track"
+        assert seen
+        time.sleep(0.12)
+        ear.push(np.zeros((960, 4), np.float32))
+        assert ear.glance()["scores"][-1][1] == 0.07
+    finally:
+        ear.close()
+
+
 def test_after_the_word_the_trace_keeps_moving():
     ear = _ear()
     try:
@@ -158,6 +182,7 @@ def test_failed_refine_does_not_look_like_a_direction():
 if __name__ == "__main__":
     test_erle_is_the_ratio_the_filter_already_has()
     test_trace_keeps_only_the_recent_window()
+    test_tracking_asks_the_detector_again()
     test_after_the_word_the_trace_keeps_moving()
     test_refine_records_wait_and_both_azimuths()
     test_failed_refine_does_not_look_like_a_direction()

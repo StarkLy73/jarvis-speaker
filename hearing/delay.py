@@ -18,6 +18,9 @@ WIN_S = 1.0
 EVERY_S = 0.5
 CONF = 8.0
 EARLY_S = 0.025
+# После первой привязки задержку двигаем не больше чем на 4 мс за замер.
+# Скачок на десятки миллисекунд стирал опору фильтра, и подавление падало в ноль.
+SLEW_S = 0.004
 
 
 class RefAlign:
@@ -136,19 +139,31 @@ class RefAlign:
             self._apply(found)
             self._cand = None
             return True
+        # Дрожание оценки на 2–3 мс разваливает уже найденную комнату.
+        # Пока расхождение меньше 8 мс, задержку не трогаем: хвост фильтра это перекрывает.
+        if abs(found - self.lag) <= int(0.008 * self.rate):
+            self._cand = None
+            return False
         if abs(found - self.lag) < jump:
             self._cand = None
-            if abs(found - self.lag) >= 2:
-                self._apply(found)
-            else:
-                self.ready = True
+            self._step_toward(found)
             return False
         if self._cand is not None and abs(self._cand - found) <= int(0.004 * self.rate):
-            self._apply(found)
-            self._cand = None
-            return True
+            self._step_toward(found)
+            self._cand = None if abs(found - self.lag) <= int(self.rate * SLEW_S) else int(found)
+            return False
         self._cand = int(found)
         return False
+
+    def _step_toward(self, found: int) -> None:
+        slew = max(2, int(self.rate * SLEW_S))
+        delta = int(found) - int(self.lag)
+        if abs(delta) < 2:
+            self.ready = True
+            return
+        if abs(delta) > slew:
+            found = int(self.lag) + (slew if delta > 0 else -slew)
+        self._apply(found)
 
     def _estimate(self) -> tuple[int | None, float]:
         ahead = -self.lmin

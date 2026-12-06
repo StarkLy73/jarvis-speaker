@@ -222,6 +222,19 @@ def test_quiet_dip_does_not_add_energy():
     assert plotted >= -0.4, plotted
 
 
+def test_locked_delay_ignores_a_few_milliseconds():
+    aligner = delay.RefAlign(RATE)
+    locked = int(0.10 * RATE)
+    aligner._apply(locked)
+    near = locked + int(0.003 * RATE)
+    assert aligner._take_lag(near, 20.0) is False
+    assert aligner.lag == locked
+    far = locked + int(0.040 * RATE)
+    assert aligner._take_lag(far, 20.0) is False
+    assert aligner._take_lag(far, 20.0) is False
+    assert abs(aligner.lag - (locked + int(delay.SLEW_S * RATE))) <= 2
+
+
 def test_reference_resampler_keeps_time():
     fifo = refifo.RefFifo()
     whole = array.array("h", (int(20000 * math.sin(2 * math.pi * 440 * i / 44100)) for i in range(44100)))
@@ -251,5 +264,6 @@ if __name__ == "__main__":
     test_silence_keeps_weights_and_resumes()
     test_double_talk_freezes_and_keeps_speech()
     test_quiet_dip_does_not_add_energy()
+    test_locked_delay_ignores_a_few_milliseconds()
     test_reference_resampler_keeps_time()
     print("ok")
