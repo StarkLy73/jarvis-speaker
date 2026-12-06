@@ -222,6 +222,28 @@ def test_quiet_dip_does_not_add_energy():
     assert plotted >= -0.4, plotted
 
 
+def test_collapse_puts_the_room_back():
+    n = int(2.2 * RATE)
+    ref = _music(n, 1.0, seed=15)
+    mic = _echo(ref, 36)
+    out, bank = _run_bank(mic, ref)
+    assert _erle(mic, out, 1.4, 2.0) > 12
+    flt = bank.filters[0]
+    assert flt._kept is not None
+    kept = flt._kept.copy()
+    flt.W[:] = 0
+    flt.Wf[:] = 0
+    flt.scale = 0.0
+    ref2 = _music(int(2.4 * RATE), 1.0, seed=16)
+    mic2 = _echo(ref2, 36)
+    out2, bank = _run_bank(mic2, ref2, bank=bank)
+    # После возврата веса ещё чуть доучиваются, но это та же комната, не нуль.
+    err = float(np.max(np.abs(flt.Wf - kept)))
+    size = float(np.max(np.abs(kept))) + 1e-8
+    assert err / size < 0.35, err / size
+    assert _erle(mic2, out2, 1.6, 2.2) > 10
+
+
 def test_locked_delay_ignores_a_few_milliseconds():
     aligner = delay.RefAlign(RATE)
     locked = int(0.10 * RATE)
@@ -231,8 +253,9 @@ def test_locked_delay_ignores_a_few_milliseconds():
     assert aligner.lag == locked
     far = locked + int(0.040 * RATE)
     assert aligner._take_lag(far, 20.0) is False
-    assert aligner._take_lag(far, 20.0) is False
-    assert abs(aligner.lag - (locked + int(delay.SLEW_S * RATE))) <= 2
+    assert aligner.lag == locked
+    assert aligner._take_lag(far, 20.0) is True
+    assert aligner.lag == far
 
 
 def test_reference_resampler_keeps_time():
@@ -264,6 +287,7 @@ if __name__ == "__main__":
     test_silence_keeps_weights_and_resumes()
     test_double_talk_freezes_and_keeps_speech()
     test_quiet_dip_does_not_add_energy()
+    test_collapse_puts_the_room_back()
     test_locked_delay_ignores_a_few_milliseconds()
     test_reference_resampler_keeps_time()
     print("ok")

@@ -79,6 +79,7 @@ class Dialog:
         app.turn = None
         app._reset_wake()
         self._drop_beam()
+        self._ask_hearing_release()
         app.resolver.update(phase=None, **facts)
 
 
@@ -95,6 +96,7 @@ class Dialog:
         if not app._follow_stream:          # продолжение реплики — тот же разговор, луч остаётся
             self._drop_beam()
             self.restore_media()
+            self._ask_hearing_release()
         app._mic_quiet_until = time.time() + 0.3
 
 
@@ -113,6 +115,7 @@ class Dialog:
             app.turn = None
             app._reset_wake()
             self._drop_beam()
+            self._ask_hearing_release()
             app.resolver.update(phase=None, error_until=time.time() + 1.5)
             app._set_timer("err", 1.6, app.resolver.refresh)
 
@@ -147,6 +150,11 @@ class Dialog:
         arr = getattr(self.app.mic, "array", None)
         if arr is not None:
             arr.release()
+
+    def _ask_hearing_release(self):
+        ear = getattr(self.app, "_hearing_in", None)
+        if ear is not None:
+            ear.ask_release()
 
     def _beam_on(self) -> bool:
         return getattr(self.app.mic, "array", None) is not None

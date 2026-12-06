@@ -28,6 +28,7 @@ from hearing.dsp import fractional_shift  # noqa: E402
 from hearing.geom import angle_diff, arrival_delays, positions  # noqa: E402
 from hearing.pipeline import Hearing  # noqa: E402
 from hearing.refine import PostFilter, classical_res  # noqa: E402
+from hearing.trace import erle_db  # noqa: E402
 
 RATE = 48000
 LOW = 16000
@@ -249,6 +250,57 @@ def _load_word():
     with wave.open(WORD) as w:
         pcm = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768.0
         return pcm, w.getframerate()
+
+
+def test_column_release_drops_the_beam():
+    ear = Hearing(detector=_Quiet(), leds=False)
+    try:
+        ear.mode = "track"
+        ear.azimuth = 1.0
+        ear.ask_release()
+        step = ear.push(np.zeros((960, 4), np.float32))
+        assert step.mode == "listen"
+        assert ear.mode == "listen"
+        assert ear.azimuth is None
+    finally:
+        ear.close()
+
+
+def test_good_echo_does_not_follow_a_lying_delay():
+    """Ложный пик на музыке не уводит задержку, пока вычитание ещё держится."""
+    import hearing.delay as delay_mod
+
+    ear = Hearing(detector=_Quiet(), leds=False)
+    real = delay_mod._gcc
+
+    def lie(mic, ref, lmin, lmax, rate):
+        found, conf = real(mic, ref, lmin, lmax, rate)
+        if ear._erle_hold > 4.0 and found is not None:
+            return int(found) + int(0.05 * rate), max(float(conf), 30.0)
+        return found, conf
+
+    delay_mod._gcc = lie
+    try:
+        hop = 960
+        seconds = 4.0
+        n = int(seconds * RATE)
+        ref = _music(n, RATE, 0.05, 11)
+        lag = int(0.04 * RATE)
+        echoed = np.zeros(n, np.float32)
+        echoed[lag:] = ref[:-lag]
+        mic = _plane(0.0, echoed * np.float32(0.8), RATE)
+        locked = None
+        for i in range(0, n - hop, hop):
+            ear.push(mic[i:i + hop], ref[i:i + hop], playing=True)
+            if locked is None and ear._erle_hold > 4.0 and ear.align.lag is not None:
+                locked = int(ear.align.lag)
+        db = erle_db(ear.bank)
+        assert locked is not None, ear._erle_hold
+        assert db is not None and db > 6.0, db
+        assert abs(int(ear.align.lag) - locked) <= int(0.008 * LOW), (ear.align.lag, locked, db)
+    finally:
+        delay_mod._gcc = real
+        ear.close()
 
 
 def test_codeword_survives_music_and_music_alone_does_not():

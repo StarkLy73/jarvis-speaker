@@ -145,6 +145,8 @@ class Hearing:
         self._side_hold = None
         self._side_quiet = 0
         self._echo_n = 0
+        self._erle_hold = 0.0
+        self._good_lag = None
         self._probe_down = LinearPhaseDecimator()
         self.ear_mic = b""
         self.ear_heard = b""
@@ -158,6 +160,7 @@ class Hearing:
         self._hit_t0 = 0.0
         self._hit_at = 0.0
         self._beam_deg = None
+        self._drop_asked = False
         if self.leds_on:
             self.ring_hw.show_listen()
 
@@ -185,6 +188,20 @@ class Hearing:
             self.ring_hw.show_listen()
         log.info("Луч отпущен")
 
+    def ask_release(self) -> None:
+        """Колонка закрыла диалог. Луч отпустит звуковой поток, не этот вызов."""
+        self._drop_asked = True
+
+    def _take_release(self) -> bool:
+        if not self._drop_asked:
+            return False
+        self._drop_asked = False
+        if self.mode == "listen":
+            return False
+        log.info("Колонка закончила диалог, отпускаю луч")
+        self.release()
+        return True
+
     def push(self, mics, ref=None, playing: bool = False) -> Step:
         """Кадр (отсчёты, 4), захват всегда 48 кГц.
 
@@ -194,6 +211,8 @@ class Hearing:
         Когда слово уже принято и динамик замолчал, слежение переходит на 48 кГц.
         Ответ или музыка после этого снова включают эхо, веса комнаты те же.
         """
+        if self._take_release():
+            return Step("listen", rejected=False)
         x = self._float(mics)
         if x.ndim != 2 or x.shape[1] != self.channels or len(x) == 0:
             return Step(self.mode, self.azimuth)
@@ -226,6 +245,7 @@ class Hearing:
         self.wake_boost.level = -80.0
         self.wake_boost.gain_db = 0.0
         self._echo_n = 0
+        self._erle_hold = 4.0 if self._good_lag is not None else 0.0
         self._probe_down.reset()
         self.ring.n = 0
         self.ring.i = 0
@@ -251,6 +271,7 @@ class Hearing:
         self.echo_ring.n = 0
         self.echo_ring.i = 0
         self._echo_n = 0
+        self._erle_hold = 4.0 if self._good_lag is not None else 0.0
         self.azimuth = az
         self.word = word
         self.mode = mode
@@ -272,9 +293,12 @@ class Hearing:
             self.align.resume()
         else:
             self.bank.park()
+        self.bank.drop_room()
         self.wake_boost.level = -80.0
         self.wake_boost.gain_db = 0.0
         self._echo_n = 0
+        self._erle_hold = 0.0
+        self._good_lag = None
         self._probe_down.reset()
         self.raw_ring.n = 0
         self.raw_ring.i = 0
@@ -327,10 +351,11 @@ class Hearing:
         low_ref = low_ref[-n:]
         self.ear_mic = pcm16(low.mean(axis=1)).tobytes()
         ch = int(np.argmax(np.sum(low * low, axis=0)))
-        # Пока эхо уже снято и поверх него речь, задержку не ищем заново:
-        # голос даёт ложный пик, фильтр начинает вычитать не ту музыку.
-        held = False
-        if self.align.ready:
+        # Пока вычитание держится, задержку не ищем: ложный пик на музыке
+        # сдвигал опору, фильтр вычитал не тот звук и кривая падала в ноль.
+        # Голос поверх уже снятого эха тоже не двигает задержку.
+        held = self._erle_hold > 3.0
+        if not held and self.align.ready:
             for flt in self.bank.filters:
                 if flt.double_talk and flt.Smic > 4.0 * flt.Sout:
                     held = True
@@ -338,8 +363,12 @@ class Hearing:
         aligned, jumped = self.align.feed(low_ref, low[:, ch], freeze=held)
         low_d = self.align.delay_mics(low)
         if jumped:
-            # Скачок — это другой буфер вывода, не другая комната. Веса остаются.
+            same = self._good_lag is not None and int(self.align.lag) == int(self._good_lag)
             self.bank.forget_reference()
+            if not same:
+                self.bank.drop_room()
+                self._good_lag = None
+                self._erle_hold = 0.0
             log.info(
                 "Эхо: задержка динамика %d мс",
                 int(self.align.lag * 1000 / OUT_RATE),
@@ -350,6 +379,20 @@ class Hearing:
             clean = self.bank.process(low_d, aligned, adapt=True)
         else:
             clean = low
+        talk = any(flt.double_talk for flt in self.bank.filters)
+        db = erle_db(self.bank) if self.align.ready else None
+        if db is not None and not talk:
+            if self._erle_hold <= 0.0:
+                self._erle_hold = db
+            else:
+                self._erle_hold += 0.02 * (db - self._erle_hold)
+        if self._erle_hold > 4.0 and self.align.ready and self.align.lag is not None:
+            self._good_lag = int(self.align.lag)
+        if getattr(self.bank, "recovered", False):
+            log.info(
+                "Эхо просело в ноль, вернул выученную комнату, задержка %d мс",
+                int((self.align.lag or 0) * 1000 / OUT_RATE),
+            )
         self._echo_n += 1
         if self._echo_n % 5 == 0 and self.align.ready:
             db = erle_db(self.bank)
@@ -359,7 +402,6 @@ class Hearing:
             mic_db = dbfs(low[:, ch])
             out_db = dbfs(clean[:, ch])
             if self.align.ready:
-                talk = any(flt.double_talk for flt in self.bank.filters)
                 where = "—" if self.azimuth is None else f"{math.degrees(self.azimuth) % 360:.0f}°"
                 if self._side_hold is not None:
                     where += " держу"
@@ -622,9 +664,18 @@ class Hearing:
                 else:
                     ref = np.pad(ref, (len(heard_m) - len(ref), 0))
                 heard_m = self.post.feed(heard_m, ref)
-            out = self.wake_boost.apply(heard_m)
-            gate = float(self.detector.threshold(self.word) if self.word else self.detector.threshold())
-            floor = min(self.scout, gate)
+            # Пока музыка в микрофоне ещё не стала тише, детектор её не слышит.
+            # Иначе остаток поднимается к уровню слова и колонка уходит в «слушаю»
+            # без настоящего кодового слова.
+            live = erle_db(self.bank)
+            talk = any(flt.double_talk for flt in self.bank.filters)
+            if self._erle_hold < 6.0 or (not talk and (live is None or live < 4.0)):
+                out = np.zeros_like(heard_m)
+                floor = None
+            else:
+                out = self.wake_boost.apply(heard_m)
+                gate = float(self.detector.threshold(self.word) if self.word else self.detector.threshold())
+                floor = min(self.scout, gate)
         else:
             out = self._to16(mono, streaming=True)
             floor = None
@@ -780,6 +831,8 @@ class Hearing:
 
     def on_idle(self):
         """Пауза по часам, даже если микрофон завис и новых кадров нет."""
+        if self._take_release():
+            return
         if self.mode == "refine" and time.monotonic() - self._refine_since > 1.0:
             ev = self._note_decision(
                 "miss", self._scout_score, None, self._az_deg(), 0.0, self._scout_score,

@@ -23,6 +23,11 @@ SOCK = os.environ.get("JARVIS_HEARING_SOCK", "/run/jarvis/hearing.sock")
 REF = os.environ.get("JARVIS_REF", "/run/jarvis/ref.fifo")
 
 
+def pack_msg(msg: dict) -> bytes:
+    raw = json.dumps(msg, ensure_ascii=False).encode("utf-8")
+    return len(raw).to_bytes(4, "big") + raw
+
+
 def pin_cores(spec: str) -> None:
     """Оставить процессу только перечисленные ядра. Пусто или чужие номера — не трогать."""
     if not spec or not hasattr(os, "sched_setaffinity"):
@@ -121,6 +126,8 @@ class HearingIn(threading.Thread):
         self.path = path
         self._stop = threading.Event()
         self._rest = b""
+        self._conn = None
+        self._io = threading.Lock()
 
     def stop(self):
         self._stop.set()
@@ -142,6 +149,8 @@ class HearingIn(threading.Thread):
             return
         log.info("Слух подключён: %s", self.path)
         sock.settimeout(0.5)
+        with self._io:
+            self._conn = sock
         buf = b""
         try:
             while not self._stop.is_set():
@@ -159,7 +168,22 @@ class HearingIn(threading.Thread):
                     raw, buf = buf[4:4 + n], buf[4 + n:]
                     self._on(json.loads(raw.decode("utf-8")))
         finally:
+            with self._io:
+                if self._conn is sock:
+                    self._conn = None
             sock.close()
+
+    def ask_release(self) -> None:
+        """Диалог на колонке кончился: слух должен погасить луч вместе с кольцом."""
+        blob = pack_msg({"t": "release"})
+        with self._io:
+            conn = self._conn
+            if conn is None:
+                return
+            try:
+                conn.sendall(blob)
+            except OSError:
+                pass
 
     def _on(self, msg: dict):
         kind = msg.get("t")

@@ -51,6 +51,10 @@ class EchoFilter:
         self.Smic = 1e-9
         self.quiet_ref = False
         self.scale = 0.0
+        self._kept = None
+        self._kept_scale = 1.0
+        self._lost = 0
+        self.recovered = False
 
     def park(self) -> None:
         """Опора замолчала: спектры сбросить, импульс комнаты оставить."""
@@ -81,6 +85,7 @@ class EchoFilter:
             self._dt_arm = 0
             self.quiet_ref = False
             self._note_out(d, d)
+            self.recovered = self._guard(False)
             return d, np.zeros(n, np.float32), False
         if loud:
             self.ref_seen += n / rate
@@ -112,6 +117,7 @@ class EchoFilter:
         self._talk(d, yf)
         heard = self._project(d, yf)
         if not adapt or not loud or self.double_talk or self.quiet_ref:
+            self.recovered = self._guard(bool(loud))
             return heard, yf, loud or history
         z = np.zeros(n, np.float32)
         err = np.fft.rfft(np.concatenate([z, eb]))
@@ -150,7 +156,45 @@ class EchoFilter:
         g[:, n:] = 0
         self.W += np.fft.rfft(g, axis=1).astype(np.complex64)
         self.updates += 1
+        self.recovered = self._guard(True)
         return heard, yf, True
+
+    def _guard(self, loud: bool) -> bool:
+        """Рабочая комната, которая уже глушила эхо, не остаётся в нуле.
+
+        Пока вычитание держится, веса запоминаем. Если при громкой опоре
+        остаток снова равен микрофону и так продолжается около секунды —
+        возвращаем те веса. Тишина и тихий провал музыки сюда не входят.
+        """
+        ratio = self.Smic / max(self.Sout, 1e-12)
+        if (
+            self.adapted and loud and not self.quiet_ref and not self.double_talk
+            and self.scale > 0.2 and ratio > 10 ** (4.0 / 10.0)
+        ):
+            self._kept = self.Wf.copy()
+            self._kept_scale = float(max(self.scale, 0.35))
+            self._lost = 0
+            return False
+        if self._kept is None or not loud or self.quiet_ref:
+            self._lost = 0
+            return False
+        if ratio < 10 ** (1.0 / 10.0):
+            self._lost += 1
+        else:
+            self._lost = 0
+        if self._lost < 40:
+            return False
+        self.W = self._kept.copy()
+        self.Wf = self._kept.copy()
+        self.scale = self._kept_scale
+        self.Sff = max(self.Sdd * 0.25, 1e-6)
+        self.Sbb = self.Sff
+        self.Sout = max(self.Smic * 10 ** (-6.0 / 10.0), 1e-9)
+        self._lost = 0
+        self.double_talk = False
+        self._dt_hold = 0
+        self._better = 0
+        return True
 
     def _follow_ref(self, xe: float) -> None:
         """Огибающая опоры: громкое запоминается сразу, тишина отпускает около секунды."""
@@ -179,7 +223,9 @@ class EchoFilter:
         if raw >= self.scale:
             self.scale += 0.6 * (raw - self.scale)
         else:
-            self.scale += 0.25 * (raw - self.scale)
+            # Уже есть комната: долю не роняем в ноль на одном непохожем такте.
+            down = 0.08 if self._kept is not None else 0.25
+            self.scale += down * (raw - self.scale)
         if self.scale <= 1e-4:
             out = d
         else:
@@ -259,6 +305,16 @@ class MicBank:
             flt.Sout = 1e-9
             flt.Smic = 1e-9
             flt.quiet_ref = False
+            flt._kept = None
+            flt._kept_scale = 1.0
+            flt._lost = 0
+            flt.recovered = False
+
+    def drop_room(self) -> None:
+        """Новая задержка: запомненную комнату не возвращать поверх другого сдвига."""
+        for flt in self.filters:
+            flt._kept = None
+            flt._lost = 0
 
     def process(self, mics: np.ndarray, ref: np.ndarray, adapt: bool = True) -> np.ndarray:
         mics = np.asarray(mics, np.float32)
@@ -270,6 +326,7 @@ class MicBank:
         self._xref = np.concatenate([self._xref, ref])
         parts = []
         n = self.n
+        self.recovered = False
         while len(self._pend) >= n:
             d = self._pend[:n]
             x = self._xref[:n]
@@ -279,6 +336,8 @@ class MicBank:
             for c, flt in enumerate(self.filters):
                 e, _, _ = flt.process(d[:, c], x, adapt=adapt)
                 block[:, c] = e
+                if flt.recovered:
+                    self.recovered = True
             parts.append(block)
         if not parts:
             return mics.copy()

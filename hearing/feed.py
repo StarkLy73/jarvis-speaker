@@ -43,6 +43,7 @@ class ColumnFeed:
         self._busy = False
         self._cue = False
         self._prev = ""
+        self.on_release = None
 
     def start(self) -> None:
         folder = os.path.dirname(self.path)
@@ -82,7 +83,9 @@ class ColumnFeed:
             pass
 
     def observe(self, step) -> None:
-        fresh = step.mode in ("confirm", "refine") and self._prev not in ("confirm", "refine")
+        # «Уточняю» — ещё не слово. Раньше этот кадр сразу включал колонке «слушаю»
+        # и приглушал музыку, хотя детектор порог так и не перешёл.
+        fresh = step.mode == "confirm" and self._prev != "confirm"
         self._prev = step.mode
         if step.mode in ("confirm", "track", "refine"):
             self._busy = True
@@ -146,7 +149,37 @@ class ColumnFeed:
                     old.close()
                 except OSError:
                     pass
+            threading.Thread(target=self._read, args=(conn,), name="column-read", daemon=True).start()
             log.info("Колонка подключилась к слуху")
             # Перезапуск слуха обрывает фразу. Без этого колонка так и сидит
             # в «слушаю», а музыка остаётся приглушённой.
             self.send({"t": "release"})
+
+    def take(self, msg: dict) -> None:
+        """Кадр от колонки. Сейчас это только «диалог кончился, отпусти луч»."""
+        if msg.get("t") == "release":
+            fn = self.on_release
+            if fn is not None:
+                fn()
+
+    def _read(self, conn) -> None:
+        buf = b""
+        while True:
+            try:
+                chunk = conn.recv(65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buf += chunk
+            while len(buf) >= 4:
+                n = int.from_bytes(buf[:4], "big")
+                if n <= 0 or n > 1_000_000:
+                    return
+                if len(buf) < 4 + n:
+                    break
+                raw, buf = buf[4:4 + n], buf[4 + n:]
+                try:
+                    self.take(json.loads(raw.decode("utf-8")))
+                except ValueError:
+                    continue

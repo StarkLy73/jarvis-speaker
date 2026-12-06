@@ -52,6 +52,21 @@ def _capture(device: str):
     return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
 
 
+def discard_pending(frames: queue.Queue) -> int:
+    """Кадры, снятые пока слово ещё уточнялось.
+
+    Микрофон в это время не останавливается, очередь держит до 8 с.
+    Если отдать их после решения, сервер считает эти секунды уже ожиданием речи.
+    """
+    n = 0
+    while True:
+        try:
+            frames.get_nowait()
+        except queue.Empty:
+            return n
+        n += 1
+
+
 def _drain_err(proc):
     if proc.stderr is None:
         return
@@ -218,6 +233,7 @@ def main(argv=None):
     if args.speaker:
         from .feed import ColumnFeed
         feed = ColumnFeed()
+        feed.on_release = hearing.ask_release
         feed.start()
     elif args.bus:
         from .edge import Edge
@@ -268,6 +284,16 @@ def main(argv=None):
                 az = step.azimuth
                 deg = "" if az is None else f", {math.degrees(az) % 360:.0f}°"
                 log.info("Фраза «%s» на сервер%s, %d отсчётов", step.word, deg, len(step.phrase))
+                # Расчёт уточнения блокирует этот цикл на секунды. Очередь за это
+                # время наполняется. Её нельзя слать следом за фразой: сервер примет
+                # запас за уже прошедшее ожидание речи. Дальше — только новый звук,
+                # с того же момента, когда колонка включает «слушаю».
+                stale = discard_pending(mic.frames)
+                if stale:
+                    log.info(
+                        "Пока слово уточнялось, микрофон копил %d мс. Этот звук серверу не уходит",
+                        stale * CHUNK * 1000 // RATE,
+                    )
     except KeyboardInterrupt:
         log.info("Стоп")
     finally:
