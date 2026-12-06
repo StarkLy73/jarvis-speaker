@@ -52,10 +52,14 @@ def test_two_frames_do_not_fire_and_a_gap_resets():
     scores = [0.0] * WARMUP_STEPS + [0.9, 0.91, 0.2, 0.8, 0.82, 0.95]
     ear = detector(scores)
     assert push(ear, WARMUP_STEPS + 2) is False
+    assert ear.streak == 2
     assert push(ear, 1) is False
     assert ear._open["jarvis"] == []
+    assert ear.streak == 0
     assert push(ear, 3) is True
     assert ear.hit_scores == (0.8, 0.82, 0.95)
+    assert ear.live == 0.95
+    assert 0 < ear.hit_t0 <= ear.hit_at
 
 
 def test_three_frames_fire_once():
@@ -64,6 +68,8 @@ def test_three_frames_fire_once():
     assert ear.patience == 3
     assert push(ear, WARMUP_STEPS + 3) is True
     assert ear.hit_scores == (0.6, 0.7, 0.8)
+    assert ear.live == 0.8
+    assert ear.streak == 0
     assert push(ear, 1) is False
 
 

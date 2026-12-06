@@ -208,8 +208,8 @@ class RefFifo:
     def __init__(self, path: str = REF):
         self.path = path
         self.fd = None
-        self._prev = 0.0
-        self._have = False
+        self._pend = array.array("h")
+        self._pos = 0.0
 
     def __call__(self, key, rate, channels, width, data: bytes, t_write: float):
         pcm = self._to_48(data, int(rate), int(channels), int(width))
@@ -260,16 +260,26 @@ class RefFifo:
         if rate <= 0 or not mono:
             return b""
         if rate == 48000:
+            self._pend = array.array("h")
+            self._pos = 0.0
             return mono.tobytes()
-        out = array.array("h")
+        # Линейная интерполяция без потерянного отсчёта на границе куска:
+        # один отброшенный отсчёт на кадр уводил задержку примерно на миллисекунду в секунду,
+        # фильтр вычитал уже другой кусок музыки и эхо оставалось.
+        self._pend.extend(mono)
         step = rate / 48000.0
-        pos = self._prev
-        n = len(mono)
-        while pos < n - 1:
+        pos = self._pos
+        out = array.array("h")
+        n = len(self._pend)
+        while pos + 1 < n:
             i = int(pos)
             frac = pos - i
-            sample = mono[i] * (1 - frac) + mono[i + 1] * frac
-            out.append(int(max(-32768, min(32767, sample))))
+            sample = self._pend[i] * (1 - frac) + self._pend[i + 1] * frac
+            out.append(int(max(-32768, min(32767, round(sample)))))
             pos += step
-        self._prev = pos - (n - 1) if n else 0.0
+        drop = int(pos)
+        if drop > 0:
+            del self._pend[:drop]
+            pos -= drop
+        self._pos = pos
         return out.tobytes()

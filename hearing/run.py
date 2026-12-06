@@ -211,6 +211,7 @@ def main(argv=None):
     speaker = SpeakerRef("" if col.aec is False else _ref_path())
     from .probe import Probe
     probe = Probe()
+    probe.glance = hearing.glance
     probe.start()
     edge = None
     feed = None

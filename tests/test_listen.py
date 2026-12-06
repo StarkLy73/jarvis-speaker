@@ -156,6 +156,31 @@ def test_music_stops_when_word_fires():
     a._cancel_all_timers()
 
 
+def test_hearing_phrase_ducks_music_and_the_assistant():
+    a, sent, rings, _ = _app()
+    a.mic.remember = lambda frame: None
+    _media(a)
+    a.dialog.cue_heard("jarvis")
+    a.dialog.open_from_hearing("jarvis", FRAME * 8, 0.8)
+    assert a.resolver.state == "listen" and rings[-1] == "listen"
+    assert a._media_id == "m1" and a.out.is_busy()
+    assert a.out._cur.env_to == 0.0
+    a._cancel_all_timers()
+
+    b, sent_b, rings_b, _ = _app()
+    b.mic.remember = lambda frame: None
+    _fire(b)
+    tid = b.turn["id"]
+    b._on_json({"t": "turn_stop", "turn": tid, "reason": "eos"})
+    b._on_json({"t": "tts_start", "id": "voice", "rate": 16000, "turn": tid})
+    b.out.write(b"\x01\x00" * 1600)
+    assert b.resolver.state == "speak" and b.out.is_busy()
+    b.dialog.open_from_hearing("jarvis", FRAME * 4, 0.8)
+    assert b.resolver.state == "listen"
+    assert (not b.out.is_busy()) or b.out._cur.env_to == 0.0
+    b._cancel_all_timers()
+
+
 def test_hearing_cue_ducks_music_and_plays_the_next_server_track():
     a, sent, rings, tones = _app()
     _media(a)

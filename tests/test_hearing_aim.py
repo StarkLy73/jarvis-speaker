@@ -53,6 +53,34 @@ def test_track_leaves_echo_and_keeps_the_person():
         ear.close()
 
 
+def test_reply_after_the_word_starts_echo_again():
+    ear = _ear()
+    try:
+        ear.mode = "track"
+        ear._echo = True
+        ear.proc_rate = 16000
+        ear.azimuth = 1.2
+        ear.word = "jarvis"
+        ear._last_voice = time.monotonic()
+        ear.delays = np.array([0.0, 2.0, 4.0, 6.0])
+        ear.align.lag = 2880
+        ear.align.delay = 2880 - ear.align.pre
+        ear.align.ready = True
+        ear.bank.filters[0].ref_seen = 3.5
+        ear.push(np.zeros((960, 4), np.float32))
+        assert not ear._echo and ear.proc_rate == 48000
+        ref = np.full(960, 0.1, np.float32)
+        step = ear.push(np.zeros((960, 4), np.float32), ref)
+        assert step.mode == "track" and step.azimuth == 1.2
+        assert ear._echo and ear.proc_rate == 16000
+        assert ear.word == "jarvis"
+        assert np.allclose(ear.delays, [0.0, 2.0, 4.0, 6.0])
+        assert ear.align.ready and ear.align.lag == 2880
+        assert ear.bank.filters[0].ref_seen >= 3.5
+    finally:
+        ear.close()
+
+
 def test_confirm_does_not_drop_the_echo_path():
     ear = _ear()
     try:
@@ -70,5 +98,6 @@ def test_confirm_does_not_drop_the_echo_path():
 
 if __name__ == "__main__":
     test_track_leaves_echo_and_keeps_the_person()
+    test_reply_after_the_word_starts_echo_again()
     test_confirm_does_not_drop_the_echo_path()
     print("ok")

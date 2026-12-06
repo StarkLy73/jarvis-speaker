@@ -133,6 +133,24 @@ def test_next_stream_waits_for_fade_then_plays():
     assert abs(int(a[neg[0] - 1])) < 100
 
 
+def test_duck_keeps_playing_the_buffer_and_only_lowers_volume():
+    """Музыка не обрывается и не теряет запас: играет дальше, но тише."""
+    ao = AudioOut("sim", simulate=True, prebuffer_ms=20)
+    ao.start("m", 16000)
+    ao.write(np.full(16000 * 3, 16000, np.int16).tobytes())
+    time.sleep(0.2)
+    ao.fade_gain(0.0, 0.5, "m")
+    wr = ao._cur.wr
+    time.sleep(1.0)
+    grown = ao._cur.wr - wr
+    env = ao._cur.env
+    live = ao._cur.live()
+    ao.stop()
+    assert live
+    assert grown > 16000 * 2 * 0.7, grown
+    assert env < 0.05, env
+
+
 def test_output_caps_jack_and_limits():
     assert output_caps("plughw:0,0", simulate=True)["probed"] is False
     p = parse_hw_params("FORMAT: S16_LE S24_3LE\nCHANNELS: 2\nRATE: [44100 96000]\n")

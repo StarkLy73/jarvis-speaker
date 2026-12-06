@@ -424,8 +424,11 @@ class AudioOut:
             s.song_t = now
             s.in_wr += src_n
 
-    def _out(self, s, proc, data: bytes, fading_ok=False) -> int:
+    def _out(self, s, proc, data: bytes, fading_ok=False, gain=True) -> int:
         """Отдать кусок в aplay частями по ~20 мс, чтобы «стоп» был слышен сразу.
+
+        Громкость считается здесь, на каждом куске. Запас сервера не выбрасывается:
+        музыка играет дальше, только тише или громче.
         -> сколько байт отдано (меньше длины — прервали)."""
         step = max(s.frame, (s.bps // 50) // s.frame * s.frame)
         done = 0
@@ -433,6 +436,8 @@ class AudioOut:
             if s.killed or (s.fading and not fading_ok):
                 break
             part = data[i:i + step]
+            if gain:
+                part = self._scale(part, s.extra_db, s.width, s)
             if self.simulate:
                 time.sleep(len(part) / s.bps)
             else:
@@ -478,7 +483,7 @@ class AudioOut:
                     cut = len(item) - len(item) % s.frame
                     item, carry = item[:cut], item[cut:]
                     if item:
-                        pending.append(self._scale(item, s.extra_db, s.width, s))
+                        pending.append(item)
                         size += len(item)
                 if proc is None and pending and (self.simulate or size >= prebuf or ended):
                     deadline = time.monotonic() + 2.0
@@ -546,10 +551,10 @@ class AudioOut:
                 break
             if item is None or item is FADE:
                 continue
-            buf += self._scale(item[:len(item) - len(item) % s.frame], s.extra_db, s.width, s)
+            buf += item[:len(item) - len(item) % s.frame]
         tail = fade_out(buf[:need], s.width, s.ch)
         if not tail:
             return
         if proc is None and not self.simulate:
             proc = self._open(s)
-        self._out(s, proc, tail, fading_ok=True)
+        self._out(s, proc, tail, fading_ok=True, gain=False)

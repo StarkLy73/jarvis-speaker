@@ -217,18 +217,21 @@ class Dialog:
                 app.feed.event("ignored", state="изменилось, пока считали")
 
     def silence_media(self) -> None:
-        """Текущий трек мешает слышать человека. Громкость уходит в тишину за полсекунды.
+        """В слушании музыка и речь становятся тише. Поток музыки не трогаем.
 
-        Поток не закрываем: что играть дальше, присылает сервер. К прежнему уровню
-        эта же музыка вернётся за секунду, когда разговор кончится.
+        Что играть и когда остановить — решает сервер. Колонка только уводит
+        громкость в тишину и после разговора возвращает её на место.
         """
         app = self.app
         sid = app._media_id
-        if not sid:
-            return
-        log.info("Слушаю: музыка затихает за %.1f с", DUCK_S)
-        app._media_ducked = sid
-        app.out.fade_gain(0.0, DUCK_S, sid)
+        cur = app.out.playing_id()
+        if sid:
+            log.info("Слушаю: музыка затихает за %.1f с", DUCK_S)
+            app._media_ducked = sid
+            app.out.fade_gain(0.0, DUCK_S, sid)
+        if cur and cur != sid:
+            log.info("Слушаю: речь затихает за %.1f с", DUCK_S)
+            app.out.fade_gain(0.0, DUCK_S, cur)
 
 
     def restore_media(self) -> None:
@@ -371,6 +374,7 @@ class Dialog:
     def start_turn(self, word="", follow_up=False, style=None, style_p=None, barge=False,
                    frames=None):
         app = self.app
+        self.silence_media()                # слушание всегда тише музыки и речи ассистента
         app.tv.on_interrupt()               # прежний ответ на экране больше не печатается
         tid = proto.new_id()
         app.turn = {"id": tid, "streaming": True, "confirmed": True, "stopped": False,

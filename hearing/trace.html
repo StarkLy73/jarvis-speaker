@@ -1,0 +1,382 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Слух колонки</title>
+<style>
+  body { margin: 0; background: #121417; color: #e7e1d6; font: 15px/1.4 system-ui, sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; padding: 20px 18px 40px; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0 0 6px; }
+  h2 { font-size: 14px; font-weight: 600; margin: 0 0 8px; letter-spacing: 0.02em; }
+  p { margin: 0; color: #b7b0a4; }
+  #status { min-height: 1.4em; margin: 8px 0 16px; color: #e7e1d6; }
+  .grid { display: grid; grid-template-columns: 1fr 300px; gap: 14px; }
+  section { background: #1b1e22; border-radius: 12px; padding: 12px 14px 14px; }
+  canvas { width: 100%; display: block; }
+  #score, #erle { height: 180px; }
+  #rose { height: 280px; }
+  .rose { grid-column: 2; grid-row: 1 / span 2; }
+  .hint { margin-top: 8px; font-size: 12px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px 14px; margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; color: #b7b0a4; }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+  .beam { background: #9ecbff; }
+  .word { background: #7dcea0; }
+  .refine { background: #f0a05a; }
+  #log { list-style: none; margin: 0; padding: 0; }
+  #log li { display: grid; grid-template-columns: 92px 1fr; gap: 2px 12px; padding: 10px 0; border-top: 1px solid #2c3138; }
+  #log li.empty { display: block; color: #b7b0a4; }
+  #log b { font-size: 22px; font-weight: 620; font-variant-numeric: tabular-nums; }
+  #log span { color: #b7b0a4; align-self: end; }
+  #log p { grid-column: 1 / -1; }
+  .sound { margin-top: 14px; }
+  .sound section { margin-top: 10px; }
+  audio { width: min(640px, 100%); margin-top: 8px; }
+  @media (max-width: 800px) {
+    .grid { grid-template-columns: 1fr; }
+    .rose { grid-column: auto; grid-row: auto; }
+  }
+</style>
+<main>
+  <h1>Кодовое слово поверх музыки</h1>
+  <p>Графики собираются из чисел, которые колонка и так считает. Звук второй раз не гоняется.</p>
+  <p id="status">жду кадры</p>
+  <div class="grid">
+    <section>
+      <h2>Уверенность детектора</h2>
+      <canvas id="score"></canvas>
+      <p class="hint">Синяя линия — оценка потока, шаг 80 мс. Жёлтая черта — слабое слово, зелёная — порог принятия. Кольцо — первичная оценка в момент решения, точка — уточнённая. Скобка снизу — время от первого кадра серии до решения.</p>
+    </section>
+    <section class="rose">
+      <h2>Откуда звук</h2>
+      <canvas id="rose"></canvas>
+      <ul class="legend">
+        <li><i class="beam"></i>луч, пока слушает</li>
+        <li><i class="word"></i>принятый азимут</li>
+        <li><i class="refine"></i>уточнённый азимут</li>
+      </ul>
+      <p class="hint">90° — верх кольца, если смотреть на плату сверху. Пустое кольцо — луч до уточнения.</p>
+    </section>
+    <section>
+      <h2>Эхоподавление</h2>
+      <canvas id="erle"></canvas>
+      <p class="hint">На сколько децибел музыка в микрофоне стала тише. Берётся отношение энергий, которые фильтр уже хранит.</p>
+    </section>
+  </div>
+  <section class="sound">
+    <h2>Решения</h2>
+    <ol id="log"><li class="empty">Пока не было решения.</li></ol>
+  </section>
+  <div class="sound">
+    <section>
+      <h2>До эхоподавления</h2>
+      <p>Музыка, как её слышат микрофоны.</p>
+      <audio controls src="/mic.wav"></audio>
+    </section>
+    <section>
+      <h2>После эхоподавления</h2>
+      <p>Тот же звук после вычитания того, что играет колонка. Без луча и без подъёма громкости.</p>
+      <audio controls src="/audio.wav"></audio>
+    </section>
+  </div>
+</main>
+<script>
+const MODES = {listen: "слушает", refine: "уточняет", confirm: "дослушивает", track: "держит луч"};
+
+function esc(s) {
+  return String(s).replace(/[&<>]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c]));
+}
+function angDiff(a, b) {
+  const d = Math.abs(a - b) % 360;
+  return d > 180 ? 360 - d : d;
+}
+function ago(ms, now) {
+  const s = Math.max(0, (now - ms) / 1000);
+  if (s < 1) return "только что";
+  if (s < 60) return Math.round(s) + " с назад";
+  return Math.round(s / 60) + " мин назад";
+}
+function kindName(k) {
+  if (k === "refined") return "уточнено";
+  if (k === "miss") return "не подтвердилось";
+  return "принято";
+}
+function kindColor(k) {
+  if (k === "refined") return "#f0a05a";
+  if (k === "miss") return "#e07a72";
+  return "#7dcea0";
+}
+function fit(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 320;
+  const h = canvas.clientHeight || 180;
+  const pw = Math.floor(w * dpr);
+  const ph = Math.floor(h * dpr);
+  if (canvas.width !== pw || canvas.height !== ph) {
+    canvas.width = pw;
+    canvas.height = ph;
+  }
+  const g = canvas.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return {g, w, h};
+}
+function axisEnd(data) {
+  return data.view != null ? data.view : (data.now || 0);
+}
+function drawScore(data) {
+  const {g, w, h} = fit(document.getElementById("score"));
+  g.clearRect(0, 0, w, h);
+  const now = axisEnd(data);
+  const span = 20000;
+  const left = 36, right = 16, top = 12, bottom = 22;
+  const x = (ms) => left + (ms - (now - span)) / span * (w - left - right);
+  const y = (v) => top + (1 - Math.max(0, Math.min(1.05, v))) * (h - top - bottom);
+  g.strokeStyle = "#2c3138";
+  g.lineWidth = 1;
+  [0, 0.5, 1].forEach((v) => {
+    g.beginPath();
+    g.moveTo(left, y(v));
+    g.lineTo(w - right, y(v));
+    g.stroke();
+  });
+  function hline(v, color) {
+    if (v == null) return;
+    g.save();
+    g.strokeStyle = color;
+    g.setLineDash([4, 4]);
+    g.beginPath();
+    g.moveTo(left, y(v));
+    g.lineTo(w - right, y(v));
+    g.stroke();
+    g.restore();
+    g.fillStyle = color;
+    g.font = "11px sans-serif";
+    g.fillText(Number(v).toFixed(2), 2, y(v) + 4);
+  }
+  hline(data.scout, "#e6c15a");
+  hline(data.threshold, "#7dcea0");
+  g.strokeStyle = "#9ecbff";
+  g.lineWidth = 1.6;
+  g.beginPath();
+  let pen = false;
+  for (const p of data.scores || []) {
+    const px = x(p[0]);
+    const py = y(p[1]);
+    if (!pen) { g.moveTo(px, py); pen = true; }
+    else g.lineTo(px, py);
+  }
+  g.stroke();
+  g.font = "11px sans-serif";
+  g.textAlign = "center";
+  for (const e of data.events || []) {
+    if (e.ms < now - span) continue;
+    const color = kindColor(e.kind);
+    if (e.was != null) {
+      g.strokeStyle = "#9ecbff";
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.arc(x(e.ms), y(e.was), 4.5, 0, Math.PI * 2);
+      g.stroke();
+    }
+    g.fillStyle = color;
+    g.beginPath();
+    g.arc(x(e.ms), y(e.score || 0), 4.5, 0, Math.PI * 2);
+    g.fill();
+    if (e.t0_ms != null) {
+      const x0 = Math.max(left, x(e.t0_ms));
+      const x1 = Math.min(w - right, x(e.ms));
+      g.strokeStyle = color;
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.moveTo(x0, h - 8);
+      g.lineTo(x1, h - 8);
+      g.stroke();
+      if (x1 - x0 > 44 && e.wait_ms != null) {
+        g.fillStyle = color;
+        g.fillText(e.wait_ms + " мс", (x0 + x1) / 2, h - 12);
+      }
+    }
+  }
+  g.fillStyle = "#9a9388";
+  g.textAlign = "left";
+  g.fillText("20 с", left, 12);
+}
+function drawErle(data) {
+  const {g, w, h} = fit(document.getElementById("erle"));
+  g.clearRect(0, 0, w, h);
+  const pts = (data.erle || []).filter((p) => p[1] != null);
+  if (!pts.length) {
+    g.fillStyle = "#b7b0a4";
+    g.font = "13px sans-serif";
+    g.textAlign = "center";
+    let text = "Колонка молчит — эхо не считается.";
+    if (data.echo && !data.lag_ready) text = "Ищу задержку динамика.";
+    else if (data.echo) text = "Жду первые кадры фильтра.";
+    g.fillText(text, w / 2, h / 2);
+    g.textAlign = "left";
+    return;
+  }
+  const now = axisEnd(data);
+  const span = 20000;
+  const left = 36, right = 8, top = 12, bottom = 22;
+  let lo = 0, hi = 12;
+  for (const p of pts) {
+    lo = Math.min(lo, p[1]);
+    hi = Math.max(hi, p[1]);
+  }
+  hi += 1;
+  const x = (ms) => left + (ms - (now - span)) / span * (w - left - right);
+  const y = (v) => top + (hi - v) / (hi - lo) * (h - top - bottom);
+  g.strokeStyle = "#2c3138";
+  g.beginPath();
+  g.moveTo(left, y(0));
+  g.lineTo(w - right, y(0));
+  g.stroke();
+  g.strokeStyle = "#f0a05a";
+  g.lineWidth = 1.6;
+  g.beginPath();
+  let pen = false;
+  for (const p of data.erle || []) {
+    if (p[1] == null || p[0] < now - span) { pen = false; continue; }
+    const px = x(p[0]), py = y(p[1]);
+    if (!pen) { g.moveTo(px, py); pen = true; }
+    else g.lineTo(px, py);
+  }
+  g.stroke();
+  g.fillStyle = "#9a9388";
+  g.font = "11px sans-serif";
+  g.fillText(hi.toFixed(0) + " дБ", 2, top + 10);
+  g.fillText("0", 2, y(0) + 4);
+}
+function polar(cx, cy, deg, radius) {
+  const rad = deg * Math.PI / 180;
+  return [cx + Math.cos(rad) * radius, cy - Math.sin(rad) * radius];
+}
+function drawRose(data) {
+  const {g, w, h} = fit(document.getElementById("rose"));
+  g.clearRect(0, 0, w, h);
+  const cx = w / 2, cy = h / 2;
+  const r = Math.min(w, h) * 0.34;
+  g.strokeStyle = "#3a4048";
+  g.lineWidth = 1;
+  g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2); g.stroke();
+  g.beginPath(); g.arc(cx, cy, r * 0.55, 0, Math.PI * 2); g.stroke();
+  g.fillStyle = "#9a9388";
+  g.font = "12px sans-serif";
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  [[0, "0°"], [90, "90°"], [180, "180°"], [270, "270°"]].forEach(([deg, text]) => {
+    const [px, py] = polar(cx, cy, deg, r + 16);
+    g.fillText(text, px, py);
+  });
+  const now = axisEnd(data);
+  const recent = (data.scores || []).filter((p) => p[2] != null && p[0] >= now - 20000);
+  recent.forEach((p, i) => {
+    const [px, py] = polar(cx, cy, p[2], r * 0.92);
+    g.fillStyle = "rgba(158, 203, 255, " + (0.18 + 0.6 * (i + 1) / recent.length) + ")";
+    g.beginPath();
+    g.arc(px, py, 2.4, 0, Math.PI * 2);
+    g.fill();
+  });
+  if (data.azimuth != null) {
+    const [px, py] = polar(cx, cy, data.azimuth, r);
+    g.strokeStyle = "#e7e1d6";
+    g.lineWidth = 2;
+    g.beginPath();
+    g.moveTo(cx, cy);
+    g.lineTo(px, py);
+    g.stroke();
+  }
+  const events = data.events || [];
+  const latest = events.length ? events[events.length - 1] : null;
+  events.forEach((e) => {
+    if (e.kind === "miss") return;
+    if (e !== latest && e.ms < now - 20000) return;
+    const big = e === latest;
+    if (e.coarse != null && e.azimuth != null && angDiff(e.coarse, e.azimuth) > 8) {
+      const [px, py] = polar(cx, cy, e.coarse, r * 0.72);
+      g.strokeStyle = "#9ecbff";
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.arc(px, py, big ? 6 : 4, 0, Math.PI * 2);
+      g.stroke();
+    }
+    if (e.azimuth == null) return;
+    const [px, py] = polar(cx, cy, e.azimuth, r);
+    g.fillStyle = kindColor(e.kind);
+    g.beginPath();
+    g.arc(px, py, big ? 7 : 4.5, 0, Math.PI * 2);
+    g.fill();
+  });
+  g.textAlign = "left";
+  g.textBaseline = "alphabetic";
+}
+function decisionText(e) {
+  const name = esc(e.word || "слово");
+  const wait = e.wait_ms != null ? e.wait_ms : "—";
+  const parts = "серия " + (e.streak_ms || 0) + " мс, хвост " + (e.tail_ms || 0) + " мс" +
+    (e.compute_ms ? ", расчёт " + e.compute_ms + " мс" : "");
+  if (e.kind === "refined") {
+    let aim = "";
+    if (e.coarse != null && e.azimuth != null) aim = Math.round(e.coarse) + "° → " + Math.round(e.azimuth) + "°";
+    else if (e.azimuth != null) aim = Math.round(e.azimuth) + "°";
+    return name + ": первичная " + Number(e.was || 0).toFixed(2) +
+      " → уточнённая " + Number(e.score || 0).toFixed(2) +
+      (aim ? ", азимут " + aim : "") +
+      ". От первого неуверенного кадра " + wait + " мс (" + parts + ").";
+  }
+  if (e.kind === "miss") {
+    return name + ": повтор " + Number(e.score || 0).toFixed(2) +
+      " не выше первичной " + Number(e.was || 0).toFixed(2) +
+      (e.coarse != null ? ", луч " + Math.round(e.coarse) + "°" : "") +
+      ". От первого кадра " + wait + " мс (" + parts + ").";
+  }
+  const frames = (e.frames || []).map((v) => Number(v).toFixed(2)).join(" ");
+  let aim = "";
+  if (e.azimuth != null && e.coarse != null && angDiff(e.coarse, e.azimuth) > 8)
+    aim = Math.round(e.coarse) + "° → " + Math.round(e.azimuth) + "°";
+  else if (e.azimuth != null) aim = Math.round(e.azimuth) + "°";
+  return name + ": " + Number(e.score || 0).toFixed(2) +
+    (frames ? " (" + frames + ")" : "") +
+    (aim ? ", " + aim : "") +
+    ". От первого кадра " + wait + " мс (" + parts + ").";
+}
+function render(data) {
+  const bits = [MODES[data.mode] || data.mode || "—"];
+  bits.push(data.echo ? "музыка играет" : "колонка молчит");
+  if (data.echo && !data.lag_ready) bits.push("ищу задержку динамика");
+  else if (data.lag_ready && data.lag_ms != null) bits.push("задержка динамика " + data.lag_ms + " мс");
+  if (data.echo && data.erle_db != null) bits.push("подавление " + Number(data.erle_db).toFixed(1) + " дБ");
+  if (data.echo && data.boost_db > 0.5) bits.push("детектору +" + Number(data.boost_db).toFixed(0) + " дБ");
+  if (data.patience) bits.push("серия " + (data.streak || 0) + " из " + data.patience);
+  bits.push("оценка " + Number(data.score || 0).toFixed(2));
+  if (data.paused && data.view != null) {
+    const sec = Math.max(0, Math.round(((data.now || 0) - data.view) / 1000));
+    bits.push("на графике момент " + sec + " с назад");
+  }
+  document.getElementById("status").textContent = bits.join(" · ");
+  const events = data.events || [];
+  const log = document.getElementById("log");
+  if (!events.length) {
+    log.innerHTML = "<li class='empty'>Пока не было решения. Скажите слово поверх музыки.</li>";
+  } else {
+    log.innerHTML = events.slice().reverse().map((e) => {
+      const ms = e.wait_ms != null ? e.wait_ms + " мс" : "—";
+      return "<li><b style=\"color:" + kindColor(e.kind) + "\">" + ms + "</b>" +
+        "<span>" + kindName(e.kind) + " · " + ago(e.ms, data.now || e.ms) + "</span>" +
+        "<p>" + decisionText(e) + "</p></li>";
+    }).join("");
+  }
+  drawScore(data);
+  drawErle(data);
+  drawRose(data);
+}
+async function tick() {
+  try {
+    const r = await fetch("/trace.json", {cache: "no-store"});
+    if (!r.ok) return;
+    render(await r.json());
+  } catch (err) {
+    document.getElementById("status").textContent = "нет связи с колонкой";
+  }
+}
+tick();
+setInterval(tick, 250);
+</script>

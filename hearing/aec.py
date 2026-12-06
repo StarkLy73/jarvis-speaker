@@ -1,8 +1,9 @@
-"""Короткое линейное эхо: четыре фильтра, одна опора, хвост 80 мс.
+"""Линейное эхо: по фильтру на микрофон, одна опора, хвост 160 мс.
 
-Пока динамик молчит, фильтры не вызываются. Спектрально остаток здесь не давится:
-лучи и направление считаются по линейному вычитанию. Пока поверх своего звука
-говорят, фильтр почти не учится.
+Пока в опоре тишина, веса не трогаются и не забываются. Как только звук
+возвращается, вычитание продолжается с теми же весами. Обучение идёт всегда
+и стремится уменьшить остаток, кроме двойного разговора: тогда шаг замирает,
+а уже выученное вычитание остаётся.
 """
 from __future__ import annotations
 
@@ -10,14 +11,18 @@ import math
 
 import numpy as np
 
-TAIL_MS = 80.0
+TAIL_MS = 160.0
 
 
 class EchoFilter:
-    """Частотный NLMS с разбиением: блок около 20 мс, хвост из нескольких блоков."""
+    """Частотный NLMS с разбиением: блок около 20 мс, хвост из нескольких блоков.
 
-    MU_MAX = 0.5
-    MU_START = 0.25
+    Два фильтра. Фоновый учится, рабочий подменяется им, когда остаток стабильно меньше.
+    Разошёлся фоновый — откат к рабочему, веса не обнуляются.
+    """
+
+    MU_MAX = 1.0
+    MU_FAST = 0.85
 
     def __init__(self, parts: int, block: int, rate: int):
         self.n = int(block)
@@ -37,6 +42,21 @@ class EchoFilter:
         self.ref_seen = 0.0
         self.Sff = self.Sbb = self.Sdd = 1e-9
         self._better = 0
+        self.double_talk = False
+        self._dt_hold = 0
+        self.updates = 0
+        self.ref_env = 0.0
+        self.Sout = 1e-9
+        self.Smic = 1e-9
+        self.quiet_ref = False
+
+    def park(self) -> None:
+        """Опора замолчала: спектры сбросить, импульс комнаты оставить."""
+        self.X[:] = 0
+        self.xprev[:] = 0
+        self._better = 0
+        self.double_talk = False
+        self._dt_hold = 0
 
     def process(self, d: np.ndarray, x: np.ndarray, adapt: bool = True):
         """Блок микрофона и опоры → (остаток, оценка эха, была ли опора)."""
@@ -45,43 +65,49 @@ class EchoFilter:
         d = np.asarray(d, np.float32).reshape(-1)
         x = np.asarray(x, np.float32).reshape(-1)
         blk = np.concatenate([self.xprev, x])
-        self.xprev = x
+        self.xprev = x.copy()
         self.X[1:] = self.X[:-1]
         self.X[0] = np.fft.rfft(blk)
         xe = float(np.dot(x, x))
-        active = xe > n * 1e-8 or bool(np.any(np.abs(self.X[1:]) > 1e-6))
-        if not active:
+        self._follow_ref(xe)
+        loud = xe > n * 1e-10
+        history = bool(np.any(np.abs(self.X[1:]) > 1e-7))
+        if not loud and not history:
+            self.double_talk = False
+            self._dt_hold = 0
+            self.quiet_ref = False
+            self._note_out(d, d)
             return d, np.zeros(n, np.float32), False
-        if xe > n * 1e-7:
+        if loud:
             self.ref_seen += n / rate
         yf = np.fft.irfft(np.einsum("kb,kb->b", self.Wf, self.X))[n:].astype(np.float32)
         yb = np.fft.irfft(np.einsum("kb,kb->b", self.W, self.X))[n:].astype(np.float32)
         ef = d - yf
         eb = d - yb
-        a = 0.1
+        a = 0.2
         self.Sff = (1 - a) * self.Sff + a * float(np.dot(ef, ef))
         self.Sbb = (1 - a) * self.Sbb + a * float(np.dot(eb, eb))
         self.Sdd = (1 - a) * self.Sdd + a * float(np.dot(d, d))
-        if self.Sbb < 0.7 * self.Sff and self.Sbb < self.Sdd:
+        # Тихий провал музыки: модель, снятая на громком, легко перечитается.
+        # Шаг там не делаем. Вычитание ниже само уменьшит оценку, если она слишком большая.
+        if self.Sbb < 0.85 * self.Sff and self.Sbb < self.Sdd and not self.quiet_ref:
             self._better += 1
-            if self._better >= 4:
+            if self._better >= 2:
                 self.Wf = self.W.copy()
                 self.Sff = self.Sbb
                 self._better = 0
                 ef, yf = eb, yb
         else:
             self._better = 0
-            if self.Sbb > 8 * self.Sff and self.Sbb > 2 * self.Sdd:
+            if self.Sbb > 6 * self.Sff and self.Sbb > 1.5 * self.Sdd:
                 self.W = self.Wf.copy()
                 self.Sbb = self.Sff
-        if self.Sff > 4 * self.Sdd and self.Sdd > 1e-7:
-            self.W[:] = 0
-            self.Wf[:] = 0
-            self.adapted = False
-            self.Sff = self.Sbb = self.Sdd
-            return d, np.zeros(n, np.float32), True
-        if not adapt:
-            return self._audible(d, ef), yf, True
+        use_b = float(np.dot(eb, eb)) + 1e-12 < float(np.dot(ef, ef))
+        e_out, y_out = (eb, yb) if use_b else (ef, yf)
+        self._talk(d, yf)
+        heard = self._project(d, y_out)
+        if not adapt or not loud or self.double_talk or self.quiet_ref:
+            return heard, y_out, loud or history
         z = np.zeros(n, np.float32)
         err = np.fft.rfft(np.concatenate([z, eb]))
         echo = np.fft.rfft(np.concatenate([z, yb]))
@@ -99,26 +125,71 @@ class EchoFilter:
         self.Pey = (1 - alpha) * self.Pey + alpha * pey
         self.Pyy = (1 - alpha) * self.Pyy + alpha * pyy
         self.Pyy = max(self.Pyy, 1e-12)
-        self.Pey = min(self.Pyy, max(0.005 * self.Pyy, self.Pey))
+        self.Pey = min(self.Pyy, max(0.02 * self.Pyy, self.Pey))
         self.leak = self.Pey / self.Pyy
-        px = np.sum(self.X.real ** 2 + self.X.imag ** 2, axis=0) + 1e-6
+        px = np.sum(self.X.real ** 2 + self.X.imag ** 2, axis=0).astype(np.float32)
+        floor = np.float32(1e-3 * (float(px.max()) + 1e-8))
+        alive = px > floor
+        px = np.maximum(px, floor)
+        if self.Sff < 0.5 * self.Sdd and self.ref_seen > 0.2:
+            self.adapted = True
         if self.adapted:
-            mu = np.minimum(self.MU_MAX, self.leak * y2 / (e2 + 1e-9)).astype(np.float32)
+            # Небольшой пол на громкой опоре, чтобы остаток продолжал убывать.
+            # На слабых частотах mu всё равно обнуляется ниже.
+            mu = np.minimum(self.MU_MAX, 0.06 + self.leak * y2 / (e2 + 1e-9)).astype(np.float32)
         else:
-            mu = np.full(n + 1, self.MU_START, np.float32)
-            if self.ref_seen > 0.4 and self.Sdd > 1e-9 and self.Sff < 0.25 * self.Sdd:
-                self.adapted = True
+            mu = np.full(n + 1, self.MU_FAST, np.float32)
+        mu = np.where(alive, mu, np.float32(0.0))
         g = np.fft.irfft((mu / px)[None, :] * np.conj(self.X) * err[None, :], axis=1)
         g[:, n:] = 0
         self.W += np.fft.rfft(g, axis=1).astype(np.complex64)
-        return self._audible(d, ef), yf, True
+        self.updates += 1
+        return heard, y_out, True
 
-    def _audible(self, d: np.ndarray, e: np.ndarray) -> np.ndarray:
-        """Кадр, который фильтр сделал громче микрофона, наружу не отдаём."""
-        if float(np.dot(e, e)) > float(np.dot(d, d)):
-            return d
-        return e
+    def _follow_ref(self, xe: float) -> None:
+        """Огибающая опоры: громкое запоминается сразу, тишина отпускает около секунды."""
+        if xe >= self.ref_env:
+            self.ref_env = xe
+        else:
+            self.ref_env *= math.exp(-(self.n / self.rate) / 1.5)
+        # На 12 дБ тише недавнего громкого места модель уже не учим:
+        # иначе шаг по шуму раздувает оценку, и остаток становится громче микрофона.
+        self.quiet_ref = self.ref_env > self.n * 1e-8 and xe < self.ref_env * 10 ** (-12 / 10)
 
+    def _project(self, d: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Вычесть из оценки только ту долю, которая реально уменьшает кадр.
+
+        Доля от 0 до 1: отрицательная похожесть и слишком большая оценка
+        не добавляют звук к микрофону.
+        """
+        ye = float(np.dot(y, y))
+        de = float(np.dot(d, d))
+        if ye < 1e-8 * max(de, 1e-12):
+            out = d
+        else:
+            scale = min(1.0, max(0.0, float(np.dot(d, y)) / ye))
+            out = d - np.float32(scale) * y
+        self._note_out(d, out)
+        return out
+
+    def _note_out(self, d: np.ndarray, out: np.ndarray) -> None:
+        b = 0.25
+        self.Smic = (1 - b) * self.Smic + b * float(np.dot(d, d))
+        self.Sout = (1 - b) * self.Sout + b * float(np.dot(out, out))
+
+    def _talk(self, d: np.ndarray, y: np.ndarray) -> None:
+        """Речь поверх эха: микрофон заметно громче оценки, и они слабо похожи."""
+        de = float(np.dot(d, d))
+        ye = float(np.dot(y, y))
+        hold = False
+        if ye > 0.02 * de and de > 4.0 * ye and ye > 1e-10:
+            corr = float(np.dot(d, y)) / math.sqrt(de * ye)
+            hold = corr < 0.35
+        if hold:
+            self._dt_hold = 12
+        elif self._dt_hold:
+            self._dt_hold -= 1
+        self.double_talk = self._dt_hold > 0
 
 class MicBank:
     """По фильтру на канал. Выход совпадает по времени с входом, без спектральной маски."""
@@ -127,10 +198,21 @@ class MicBank:
         self.rate = int(rate)
         self.channels = int(channels)
         self.n = max(1, int(round(self.rate * 0.020)))
-        parts = max(3, min(8, int(math.ceil(float(tail_ms) / 20.0))))
+        parts = max(3, min(16, int(math.ceil(float(tail_ms) / 20.0))))
         self.filters = [EchoFilter(parts, self.n, self.rate) for _ in range(self.channels)]
         self._pend = np.zeros((0, self.channels), np.float32)
         self._xref = np.zeros(0, np.float32)
+
+    def park(self) -> None:
+        """Динамик молчит. Веса комнаты остаются, незакрытый блок и спектры опоры — нет."""
+        self._pend = np.zeros((0, self.channels), np.float32)
+        self._xref = np.zeros(0, np.float32)
+        for flt in self.filters:
+            flt.park()
+
+    def forget_reference(self) -> None:
+        """Задержка скачком сменилась: комнату не забываем, старую опору в фильтре — да."""
+        self.park()
 
     def reset(self) -> None:
         self._pend = np.zeros((0, self.channels), np.float32)
@@ -148,6 +230,16 @@ class MicBank:
             flt.ref_seen = 0.0
             flt.Sff = flt.Sbb = flt.Sdd = 1e-9
             flt._better = 0
+            flt.double_talk = False
+            flt._dt_hold = 0
+            flt.updates = 0
+            flt.Pey = 0.0
+            flt.Pyy = 1e-12
+            flt.leak = 0.5
+            flt.ref_env = 0.0
+            flt.Sout = 1e-9
+            flt.Smic = 1e-9
+            flt.quiet_ref = False
 
     def process(self, mics: np.ndarray, ref: np.ndarray, adapt: bool = True) -> np.ndarray:
         mics = np.asarray(mics, np.float32)

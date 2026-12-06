@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -179,6 +180,12 @@ class WakeWord:
         self._steps = 0
         self._block = 0
         self._floor = None
+        self.live = 0.0
+        self.live_at = 0.0
+        self.streak = 0
+        self.hit_t0 = 0.0
+        self.hit_at = 0.0
+        self._open_at = {n: 0.0 for n in paths}
         if self.ready:
             log.info("Кодовое слово: %s", ", ".join(self.words))
         elif paths and mel is not None and emb is not None:
@@ -199,8 +206,11 @@ class WakeWord:
     def reset(self):
         self._buf = np.zeros(0, np.int16)
         self._steps = 0
+        self.streak = 0
         for n in self._open:
             self._open[n] = []
+        for n in self._open_at:
+            self._open_at[n] = 0.0
         if self.engine is not None:
             self.engine.reset()
 
@@ -253,22 +263,34 @@ class WakeWord:
     def _step(self, chunk) -> bool:
         scores = self.engine.process(chunk)
         self._steps += 1
+        now = time.monotonic()
+        if scores:
+            self.live = float(max(scores.values()))
+            self.live_at = now
         if self._steps <= WARMUP_STEPS:
             return False
         best = None
         for name, sc in scores.items():
             thr = self._floor if self._floor is not None else self.threshold(name)
             if sc >= thr:
+                if not self._open[name]:
+                    self._open_at[name] = now
                 self._open[name].append(float(sc))
                 if len(self._open[name]) >= self.patience and (best is None or sc > best[1]):
                     best = (name, sc)
             else:
                 self._open[name] = []
+                self._open_at[name] = 0.0
+        self.streak = max((len(v) for v in self._open.values()), default=0)
         if best is None:
             return False
         self.word, self.score = best[0], float(best[1])
+        self.hit_t0 = float(self._open_at.get(self.word) or now)
+        self.hit_at = now
         self.hit_scores = tuple(self._open[self.word][-self.patience:])
         self._open[self.word] = []
+        self._open_at[self.word] = 0.0
+        self.streak = 0
         weak = self._floor is not None and self.score < self.threshold(self.word)
         kind = "Слабое слово" if weak else "Кодовое слово"
         shown = ", ".join(f"{s:.2f}" for s in self.hit_scores) or f"{self.score:.2f}"
@@ -326,9 +348,14 @@ class LoudWake:
         else:
             self.run = 0
         if self.run >= self.need:
+            now = time.monotonic()
             self.run = 0
             self.cool = self.rate
             self.score = 1.0
+            self.live = 1.0
+            self.live_at = now
+            self.hit_t0 = now - self.need / self.rate
+            self.hit_at = now
             log.info("Отладочное кодовое слово по громкости луча")
             return True
         return False

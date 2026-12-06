@@ -33,6 +33,7 @@ from .dsp import (
 from .geom import angle_diff, arrival_delays, beam_angles, positions
 from .leds import DebugRing
 from .refine import AFTER, LEARN, WINDOW, parse_scout, refine_second
+from .trace import Trace, erle_db
 from .wake import LoudWake, WakeWord
 
 log = logging.getLogger("hearing")
@@ -138,6 +139,12 @@ class Hearing:
         self._probe_down = LinearPhaseDecimator()
         self.ear_mic = b""
         self.ear_heard = b""
+        self.trace = Trace()
+        self._traced_step = 0
+        self._trace_at = 0.0
+        self._hit_t0 = 0.0
+        self._hit_at = 0.0
+        self._beam_deg = None
         if self.leds_on:
             self.ring_hw.show_listen()
 
@@ -159,6 +166,7 @@ class Hearing:
             self.detector.reset()
         except Exception:
             log.exception("сброс детектора")
+        self._traced_step = 0
         if self.leds_on:
             self.ring_hw.show_listen()
         log.info("Луч отпущен")
@@ -169,8 +177,8 @@ class Hearing:
         Колонка молчит — этот тракт, 48 кГц, без эха.
         Из колонки идёт звук — четыре канала на 16 кГц, затем эхо, затем направление.
         Проверка и уточнение доигрывают в том тракте, где начались.
-        Когда слово уже принято и динамик замолчал, слежение переходит на 48 кГц
-        и дальше двигает луч за человеком.
+        Когда слово уже принято и динамик замолчал, слежение переходит на 48 кГц.
+        Ответ или музыка после этого снова включают эхо, веса комнаты те же.
         """
         x = self._float(mics)
         if x.ndim != 2 or x.shape[1] != self.channels or len(x) == 0:
@@ -178,6 +186,8 @@ class Hearing:
         want = bool(playing) or ref is not None
         if self.mode == "listen" and want != self._echo:
             self._switch(want)
+        elif not self._echo and want:
+            self._resume_echo()
         elif self.mode == "track" and self._echo and not want:
             self._hear_quiet()
         if self._echo:
@@ -198,7 +208,7 @@ class Hearing:
         self.decim.reset()
         self._down.reset()
         self._down_ref.reset()
-        self.align.reset()
+        self.bank.park()
         self.wake_boost.level = -80.0
         self.wake_boost.gain_db = 0.0
         self._echo_n = 0
@@ -211,7 +221,31 @@ class Hearing:
         where = "в прежнем луче" if az is None else f"{math.degrees(az) % 360:.0f}°"
         log.info("Музыка замолчала, слушаю человека %s на 48 кГц", where)
 
+    def _resume_echo(self) -> None:
+        """Динамик снова звучит после слова. Комната уже выучена, задержку не ищем заново."""
+        if self.proc_rate != OUT_RATE:
+            scale = float(OUT_RATE) / float(self.proc_rate or self.capture_rate)
+            self.delays = np.asarray(self.delays, np.float64) * scale
+        az = self.azimuth
+        word = self.word
+        mode = self.mode
+        self._echo = True
+        self.proc_rate = OUT_RATE
+        self._down.reset()
+        self._down_ref.reset()
+        self.align.resume()
+        self.echo_ring.n = 0
+        self.echo_ring.i = 0
+        self._echo_n = 0
+        self.azimuth = az
+        self.word = word
+        self.mode = mode
+        where = "в прежнем луче" if az is None else f"{math.degrees(az) % 360:.0f}°"
+        log.info("Снова звук, эхо с прежними весами, человек %s", where)
+
     def _switch(self, echo: bool) -> None:
+        if self._echo and not echo:
+            self.trace.note_erle(None)
         self._echo = bool(echo)
         self.proc_rate = OUT_RATE if self._echo else CAPTURE_RATE
         self.ema = None
@@ -220,7 +254,10 @@ class Hearing:
         self.decim.reset()
         self._down.reset()
         self._down_ref.reset()
-        self.align.reset()
+        if echo:
+            self.align.resume()
+        else:
+            self.bank.park()
         self.wake_boost.level = -80.0
         self.wake_boost.gain_db = 0.0
         self._echo_n = 0
@@ -242,9 +279,11 @@ class Hearing:
             self.detector.reset()
         except Exception:
             log.exception("сброс детектора")
+        self._traced_step = 0
         log.info("Слух: %s", "эхо, микрофоны 16 кГц" if self._echo else "тишина, микрофоны 48 кГц")
 
     def _push_quiet(self, x: np.ndarray) -> Step:
+        self._trace_live()
         x = self.hpf(x)
         self.ear_mic = pcm16(self._probe_down.feed(x.mean(axis=1))).tobytes()
         self.ear_heard = self.ear_mic
@@ -256,6 +295,7 @@ class Hearing:
         return self._track(x)
 
     def _push_echo(self, x: np.ndarray, ref) -> Step:
+        self._trace_live()
         x = self.hpf(x)
         ref_a = self._fit_ref(ref, len(x))
         self.raw_ring.write(x)
@@ -274,27 +314,35 @@ class Hearing:
         self.ear_mic = pcm16(low.mean(axis=1)).tobytes()
         ch = int(np.argmax(np.sum(low * low, axis=0)))
         aligned, jumped = self.align.feed(low_ref, low[:, ch])
+        low_d = self.align.delay_mics(low)
         if jumped:
-            self.bank.reset()
+            # Скачок — это другой буфер вывода, не другая комната. Веса остаются.
+            self.bank.forget_reference()
             log.info(
                 "Эхо: задержка динамика %d мс",
                 int(self.align.lag * 1000 / OUT_RATE),
             )
-        # Пока задержка не найдена, фильтр вычитал бы не тот кусок и портил слово.
-        # Музыка громкая и похожа на речь: обучение из-за этого не глушим.
+        # Пока задержка не найдена, фильтр вычитал бы не тот кусок.
+        # Двойной разговор останавливает шаг сам. Тишина опоры шаг тоже останавливает.
         if self.align.ready:
-            clean = self.bank.process(low, aligned, adapt=self.mode == "listen")
+            clean = self.bank.process(low_d, aligned, adapt=True)
         else:
             clean = low
         self._echo_n += 1
+        if self._echo_n % 5 == 0 and self.align.ready:
+            db = erle_db(self.bank)
+            if db is not None:
+                self.trace.note_erle(db)
         if self._echo_n % 100 == 0:
             mic_db = dbfs(low[:, ch])
             out_db = dbfs(clean[:, ch])
             if self.align.ready:
+                talk = any(flt.double_talk for flt in self.bank.filters)
                 log.info(
-                    "Эхо: задержка %d мс, музыка тише на %.0f дБ, детектору +%.0f дБ",
+                    "Эхо: задержка %d мс, музыка тише на %.1f дБ%s, детектору +%.0f дБ",
                     int(self.align.lag * 1000 / OUT_RATE),
                     mic_db - out_db,
+                    ", двойной разговор" if talk else "",
                     self.wake_boost.gain_db,
                 )
             else:
@@ -396,6 +444,7 @@ class Hearing:
         self._scout_score = float(score)
         self._refine_left = AFTER
         self._refine_since = time.monotonic()
+        self._stamp_hit()
         self.word = getattr(self.detector, "word", "") or ""
         log.info(
             "Слабое слово «%s»: оценка %.2f при пороге %.2f, уточняю секунду",
@@ -410,16 +459,30 @@ class Hearing:
             noise, clip, ref_clip = block[:-WINDOW], block[-WINDOW:], ref_m[-WINDOW:]
         else:
             noise, clip, ref_clip = None, block, ref_m
+        coarse = self._az_deg()
+        t_calc = time.monotonic()
         try:
             score, deg, pcm = refine_second(clip, ref_clip, noise, self._score_clip)
         except Exception:
             log.exception("уточнение")
             score, deg, pcm = 0.0, 0, None
-        log.info(
-            "Уточнение: было %.2f, стало %.2f, луч %s°",
-            self._scout_score, score, deg,
+        compute_s = time.monotonic() - t_calc
+        accepted = pcm is not None and score > self._scout_score
+        ev = self._note_decision(
+            "refined" if accepted else "miss",
+            score,
+            None if pcm is None else deg,
+            coarse,
+            compute_s,
+            self._scout_score,
         )
-        if pcm is None or score <= self._scout_score:
+        log.info(
+            "Уточнение: было %.2f, стало %.2f, луч %s°, от первого кадра %d мс "
+            "(серия %d, хвост %d, расчёт %d)",
+            self._scout_score, score, deg,
+            ev["wait_ms"], ev["streak_ms"], ev["tail_ms"], ev["compute_ms"],
+        )
+        if not accepted:
             log.info("Слабое слово не уточнилось")
             self._abort_refine()
             return Step("listen", scores=(score,), rejected=True, word=self.word)
@@ -460,12 +523,16 @@ class Hearing:
             if self._echo:
                 gate = float(self.detector.threshold(self.word) if self.word else self.detector.threshold())
                 floor = min(self.scout, gate)
-            return bool(self.detector.feed(pcm16(out), floor=floor))
+            fired = bool(self.detector.feed(pcm16(out), floor=floor))
         except Exception:
             log.exception("детектор")
             return False
+        self._note_score()
+        return fired
 
     def _lock_on_word(self):
+        self._stamp_hit()
+        self._beam_deg = self._az_deg()
         window = self.ring.latest(analysis_block(self.proc_rate) * 2)
         delays, sharp, az = estimate(window, self.proc_rate)
         beam_az = float(self.angles[self.beam])
@@ -500,8 +567,12 @@ class Hearing:
         scores = tuple(getattr(self.detector, "hit_scores", ()) or ())
         if not scores:
             scores = (float(getattr(self.detector, "score", 0.0) or 0.0),)
-        log.info("Кодовое слово «%s» принято %d кадрами подряд: %s",
-                 self.word, len(scores), ", ".join(f"{s:.2f}" for s in scores))
+        ev = self._note_decision(
+            "word", scores[-1] if scores else 0.0, self._az_deg(), self._beam_deg, 0.0, None, scores,
+        )
+        log.info("Кодовое слово «%s» принято %d кадрами подряд: %s, от первого кадра %d мс (серия %d, хвост %d)",
+                 self.word, len(scores), ", ".join(f"{s:.2f}" for s in scores),
+                 ev["wait_ms"], ev["streak_ms"], ev["tail_ms"])
         self.mode = "track"
         self._track_fill = 0
         self._last_voice = time.monotonic()
@@ -541,7 +612,10 @@ class Hearing:
     def on_idle(self):
         """Пауза по часам, даже если микрофон завис и новых кадров нет."""
         if self.mode == "refine" and time.monotonic() - self._refine_since > 1.0:
-            log.info("Уточнение прервано: микрофон замолчал")
+            ev = self._note_decision(
+                "miss", self._scout_score, None, self._az_deg(), 0.0, self._scout_score,
+            )
+            log.info("Уточнение прервано: микрофон замолчал, от первого кадра %d мс", ev["wait_ms"])
             self._abort_refine()
             return
         if self._pause_elapsed():
@@ -557,6 +631,103 @@ class Hearing:
         log.info("Длинная пауза, отпускаю луч")
         self.release()
         return Step("listen", rejected=False)
+
+    def _az_deg(self):
+        if self.azimuth is None:
+            return None
+        return float(math.degrees(self.azimuth) % 360.0)
+
+    def _stamp_hit(self) -> None:
+        now = time.monotonic()
+        det = self.detector
+        t0 = float(getattr(det, "hit_t0", 0.0) or 0.0)
+        fired = float(getattr(det, "hit_at", 0.0) or 0.0)
+        self._hit_t0 = t0 or now
+        self._hit_at = fired or self._hit_t0
+
+    def _note_score(self) -> None:
+        det = self.detector
+        step = int(getattr(det, "_steps", 0) or 0)
+        if step <= 0 or step == self._traced_step:
+            return
+        self._traced_step = step
+        self.trace.note_score(float(getattr(det, "live", 0.0) or 0.0), self._az_deg())
+
+    def _trace_live(self) -> None:
+        """Оценка и азимут пишутся и после слова: проверка, уточнение, слежение.
+
+        Детектор после срабатывания на время замолкает, поэтому страница
+        раньше замирала. Здесь точка ставится по часам, без нового прогона модели.
+        """
+        now = time.monotonic()
+        if now - self._trace_at < 0.1:
+            return
+        self._trace_at = now
+        det = self.detector
+        score = float(getattr(det, "live", 0.0) or 0.0)
+        self.trace.note_score(score, self._az_deg())
+        if self._echo and self.align.ready:
+            db = erle_db(self.bank)
+            if db is not None:
+                self.trace.note_erle(db)
+
+    def _note_decision(self, kind, score, azimuth_deg, coarse_deg=None,
+                       compute_s: float = 0.0, was=None, frames=()):
+        try:
+            now = time.monotonic()
+            t0 = self._hit_t0 or now
+            fired = self._hit_at or t0
+            item = {
+                "kind": kind,
+                "word": self.word,
+                "score": round(float(score), 3),
+                "wait_ms": int(round(max(0.0, now - t0) * 1000)),
+                "streak_ms": int(round(max(0.0, fired - t0) * 1000)),
+                "tail_ms": int(round(max(0.0, now - fired - float(compute_s)) * 1000)),
+                "compute_ms": int(round(max(0.0, float(compute_s)) * 1000)),
+                "t0_ms": self.trace.ms_of(t0),
+            }
+            if was is not None:
+                item["was"] = round(float(was), 3)
+            if azimuth_deg is not None:
+                item["azimuth"] = round(float(azimuth_deg) % 360.0, 1)
+            if coarse_deg is not None:
+                item["coarse"] = round(float(coarse_deg) % 360.0, 1)
+            got = [round(float(s), 3) for s in frames]
+            if got:
+                item["frames"] = got
+            self.trace.event(**item)
+            return item
+        except Exception:
+            log.exception("след решения")
+            return {"wait_ms": 0, "streak_ms": 0, "tail_ms": 0, "compute_ms": 0}
+
+    def glance(self) -> dict:
+        """Снимок для страницы. Новых расчётов по звуку здесь нет."""
+        det = self.detector
+        try:
+            thr = float(det.threshold(self.word) if self.word else det.threshold())
+        except Exception:
+            thr = 0.5
+        lag = self.align.lag
+        lag_ms = None if lag is None else int(round(lag * 1000 / max(1, self.align.rate)))
+        erle = erle_db(self.bank) if self._echo and self.align.ready else None
+        az = self._az_deg()
+        return self.trace.snapshot({
+            "mode": self.mode,
+            "echo": bool(self._echo),
+            "word": self.word or str(getattr(det, "word", "") or ""),
+            "score": round(float(getattr(det, "live", 0.0) or 0.0), 3),
+            "scout": round(float(self.scout), 3),
+            "threshold": round(thr, 3),
+            "azimuth": None if az is None else round(az, 1),
+            "streak": int(getattr(det, "streak", 0) or 0),
+            "patience": int(getattr(det, "patience", 0) or 0),
+            "lag_ms": lag_ms,
+            "lag_ready": bool(self.align.ready),
+            "erle_db": None if erle is None else round(erle, 1),
+            "boost_db": round(float(self.wake_boost.gain_db), 1),
+        })
 
     def _paint_track(self):
         if not self.leds_on:
