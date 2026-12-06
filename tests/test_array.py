@@ -48,6 +48,19 @@ def test_raw_sum_nulls_where_the_beam_does_not():
     assert beam > raw * 4
 
 
+def test_decimator_keeps_speech_and_drops_what_would_fold():
+    rate = 48000
+    n = rate
+    t = np.arange(n) / rate
+    speech = np.sin(2 * np.pi * 1000 * t)
+    high = np.sin(2 * np.pi * 12000 * t)
+    dec = LinearPhaseDecimator()
+    low = dec.feed(np.stack([speech, high], axis=1))
+    # 12 кГц после каждого третьего отсчёта село бы на 4 кГц.
+    assert np.sqrt(np.mean(low[500:-500, 0] ** 2)) > 0.4
+    assert np.sqrt(np.mean(low[500:-500, 1] ** 2)) < 0.02
+
+
 def test_same_decimator_keeps_mutual_delay():
     rng = np.random.default_rng(2)
     n = 48000

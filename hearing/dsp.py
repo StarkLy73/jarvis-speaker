@@ -15,9 +15,15 @@ FACTOR = CAPTURE_RATE // OUT_RATE
 
 
 def lowpass(taps: int, cutoff: float) -> np.ndarray:
+    """Линейно-фазовый ФНЧ. cutoff — доля частоты Найквиста (0..1).
+
+    Для 48→16 кГц это 0,90/3: срез на 7,2 кГц, ниже новой Найквиста 8 кГц.
+    sinc ждёт долю частоты дискретизации, поэтому доля Найквиста делится на два.
+    """
     taps = int(taps) | 1
     n = np.arange(taps) - (taps - 1) / 2
-    h = 2 * cutoff * np.sinc(2 * cutoff * n)
+    f = 0.5 * float(cutoff)
+    h = 2 * f * np.sinc(2 * f * n)
     h *= np.hamming(taps)
     h /= h.sum()
     return h.astype(np.float32)
