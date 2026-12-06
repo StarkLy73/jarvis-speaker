@@ -247,6 +247,8 @@ def main(argv=None):
             step = hearing.push(samples, speaker.take(len(samples)))
             probe.push("mic", hearing.ear_mic)
             probe.push("heard", hearing.ear_heard)
+            probe.push("live", hearing.ear_live)
+            hearing.ear_live = b""
             if edge is not None:
                 if edge.observe(step) == "release":
                     hearing.release()

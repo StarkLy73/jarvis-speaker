@@ -148,6 +148,10 @@ class Hearing:
         self._probe_down = LinearPhaseDecimator()
         self.ear_mic = b""
         self.ear_heard = b""
+        self.ear_live = b""
+        self._listen_prev = None
+        self._listen_db = None
+        self._listen_edge = None
         self.trace = Trace()
         self._traced_step = 0
         self._trace_at = 0.0
@@ -171,6 +175,7 @@ class Hearing:
         self._wake_until = 0.0
         self.speech.reset()
         self.norm.gain_db = 0.0
+        self._listen_prev = None
         try:
             self.detector.reset()
         except Exception:
@@ -618,15 +623,17 @@ class Hearing:
                     ref = np.pad(ref, (len(heard_m) - len(ref), 0))
                 heard_m = self.post.feed(heard_m, ref)
             out = self.wake_boost.apply(heard_m)
+            gate = float(self.detector.threshold(self.word) if self.word else self.detector.threshold())
+            floor = min(self.scout, gate)
         else:
             out = self._to16(mono, streaming=True)
+            floor = None
+        return self._detector_pcm(out, floor=floor)
+
+    def _detector_pcm(self, out: np.ndarray, floor=None) -> bool:
         if len(out) == 0:
             return False
         try:
-            floor = None
-            if self._echo:
-                gate = float(self.detector.threshold(self.word) if self.word else self.detector.threshold())
-                floor = min(self.scout, gate)
             fired = bool(self.detector.feed(pcm16(out), floor=floor))
         except Exception:
             log.exception("детектор")
@@ -659,11 +666,27 @@ class Hearing:
                  self.word, n or 1, POST_MS)
 
     def _watch_score(self, x: np.ndarray) -> None:
-        """После слова модель считается дальше: график не стоит на оценке срабатывания.
-
-        Новое слово отсюда не открывается, даже если детектор снова ответил.
-        """
+        """В хвосте проверки модель считается дальше, новое слово здесь не открывается."""
         self._feed_wake(self._mono(self.delays, len(x)))
+
+    def _again(self, x: np.ndarray) -> bool:
+        """Полное кодовое слово в уже открытом луче начинает слушание заново.
+
+        После ответа колонка уже свободна, а луч ещё держится до длинной паузы.
+        Детектор слово видит. Раньше ответ выбрасывался, и «слушаю» не включалось.
+        Слабый всплеск поверх музыки текущую фразу не обрывает.
+        """
+        if not self._feed_wake(self._mono(self.delays, len(x))):
+            return False
+        return self._open_on_score()
+
+    def _open_on_score(self) -> bool:
+        score = float(getattr(self.detector, "score", 0.0) or 0.0)
+        gate = float(self.detector.threshold(self.word) if self.word else self.detector.threshold())
+        if score < gate:
+            return False
+        self._lock_on_word()
+        return True
 
     def _confirm(self, x: np.ndarray) -> Step:
         self._watch_score(x)
@@ -688,13 +711,24 @@ class Hearing:
         self.mode = "track"
         self._track_fill = 0
         self._last_voice = time.monotonic()
+        self._listen_prev = None
         self.decim.reset()
         self._paint_track()
         return Step("track", self.azimuth, phrase=pcm, scores=tuple(scores), word=self.word)
 
     def _track(self, x: np.ndarray) -> Step:
-        self._watch_score(x)
         mono = self._mono(self.delays, len(x))
+        # В тишине кадр один раз уходит в 16 кГц и этот же кусок слышит детектор.
+        # Второй проход тем же прореживателем брал хвост кадра за его начало,
+        # и речь после кодового слова щёлкала каждые 20 мс.
+        leveled = None
+        if self._echo:
+            opened = self._again(x)
+        else:
+            leveled = self._to16(mono, streaming=True)
+            opened = self._detector_pcm(leveled) and self._open_on_score()
+        if opened:
+            return Step("confirm", self.azimuth, word=self.word)
         voiced = self.speech.voiced(_rms(mono))
         now = time.monotonic()
         if voiced:
@@ -702,11 +736,33 @@ class Hearing:
             self._follow(mono)
         elif self._pause_elapsed(now):
             return self._release_pause()
-        live = pcm16(self._to16(mono, streaming=True))
+        if leveled is None:
+            leveled = self._to16(mono, streaming=True)
+        live = pcm16(leveled)
+        self._note_listen(live)
         self._paint_track()
         if len(live) == 0:
             live = None
         return Step("track", self.azimuth, live=live, word=self.word)
+
+    def _note_listen(self, live: np.ndarray) -> None:
+        """Стык кадра, который уходит на сервер после пика. Отдельный звук не считается."""
+        y = np.asarray(live, np.int16).reshape(-1)
+        if len(y) < 8:
+            return
+        self.ear_live = y.tobytes()
+        sample = y.astype(np.float32)
+        inside = float(np.mean(np.abs(np.diff(sample))))
+        if self._listen_prev is None:
+            edge = 0.0
+        else:
+            edge = abs(float(sample[0]) - self._listen_prev)
+        self._listen_prev = float(sample[-1])
+        level = dbfs(sample / np.float32(32768.0))
+        ratio = 0.0 if inside < 1.0 else edge / inside
+        self._listen_db = level
+        self._listen_edge = ratio
+        self.trace.note_listen(level, ratio)
 
     def _follow(self, mono: np.ndarray):
         self._track_fill += len(mono)
@@ -836,6 +892,11 @@ class Hearing:
             "lag_ready": bool(self.align.ready),
             "erle_db": None if erle is None else round(erle, 1),
             "boost_db": round(float(self.wake_boost.gain_db), 1),
+            "norm_db": round(float(self.norm.gain_db), 1),
+            "rate": int(self.proc_rate),
+            "delays": [round(float(v), 2) for v in np.asarray(self.delays).reshape(-1)],
+            "listen_db": None if self._listen_db is None else round(float(self._listen_db), 1),
+            "listen_edge": None if self._listen_edge is None else round(float(self._listen_edge), 2),
         })
 
     def _paint_track(self):

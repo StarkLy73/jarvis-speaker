@@ -42,6 +42,7 @@ class ColumnFeed:
         self._lock = threading.Lock()
         self._busy = False
         self._cue = False
+        self._prev = ""
 
     def start(self) -> None:
         folder = os.path.dirname(self.path)
@@ -81,9 +82,11 @@ class ColumnFeed:
             pass
 
     def observe(self, step) -> None:
+        fresh = step.mode in ("confirm", "refine") and self._prev not in ("confirm", "refine")
+        self._prev = step.mode
         if step.mode in ("confirm", "track", "refine"):
             self._busy = True
-        if step.mode in ("confirm", "refine") and not self._cue:
+        if fresh:
             self._cue = True
             self.send({
                 "t": "fired",
@@ -106,6 +109,7 @@ class ColumnFeed:
 
     def note_listen(self) -> None:
         self._cue = False
+        self._prev = "listen"
         if not self._busy:
             return
         self._busy = False

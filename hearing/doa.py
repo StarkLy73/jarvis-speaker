@@ -140,12 +140,20 @@ def delay_and_sum_fast(x: np.ndarray, delays: np.ndarray) -> np.ndarray:
 
 
 def delay_and_sum(x: np.ndarray, delays: np.ndarray) -> np.ndarray:
-    """Сдвинуть каналы к первому и сложить. delays — насколько канал позже первого."""
+    """Сдвинуть каналы к первому и сложить. delays — насколько канал позже первого.
+
+    Сдвиг делается только назад, от самого позднего канала. Иначе конец каждого
+    кадра обнуляется там, где нужен ещё не пришедший отсчёт, и речь щёлкает
+    каждые 20 мс.
+    """
     x = np.asarray(x, np.float32)
     delays = np.asarray(delays, np.float64).reshape(-1)
+    if len(delays) < x.shape[1]:
+        delays = np.pad(delays, (0, x.shape[1] - len(delays)))
+    delays = delays - float(delays.max())
     acc = np.zeros(x.shape[0], np.float32)
     for c in range(x.shape[1]):
-        acc += fractional_shift(x[:, c], -float(delays[c] if c < len(delays) else 0.0))
+        acc += fractional_shift(x[:, c], -float(delays[c]))
     return acc / float(x.shape[1])
 
 

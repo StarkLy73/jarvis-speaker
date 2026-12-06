@@ -4,6 +4,7 @@
 /trace.json — эти же числа, их рисует браузер.
 /mic.wav — четыре микрофона, сведённые в моно 16 кГц, ещё до эха.
 /audio.wav — моно после эха, без луча и без подъёма громкости.
+/listen.wav — моно, которое после пика уходит на сервер: луч и нормализатор.
 Тот же адрес забирает стенд сервера.
 """
 from __future__ import annotations
@@ -46,7 +47,7 @@ class Probe:
     def __init__(self, port: int = PORT):
         self.port = int(port)
         self.url = ""
-        self._clients: dict[str, list[queue.Queue]] = {"mic": [], "heard": []}
+        self._clients: dict[str, list[queue.Queue]] = {"mic": [], "heard": [], "live": []}
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
 
@@ -120,6 +121,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._audio("mic")
         elif path in ("/audio.wav", "/heard.wav"):
             self._audio("heard")
+        elif path == "/listen.wav":
+            self._audio("live")
         else:
             self._text(404, b"not found\n")
 

@@ -226,7 +226,11 @@ class WakeBoost:
 
 
 class MonoNorm:
-    """Один скаляр на моно 16 кГц. Задержек не двигает."""
+    """Один скаляр на моно 16 кГц. Задержек не двигает.
+
+    В потоке усиление догоняет кадр плавно, от прежнего значения к новому.
+    Скачок одним числом на весь кадр щёлкал на стыке каждых 20 мс.
+    """
 
     def __init__(self, target_db: float = -20.0, max_db: float = 18.0, quiet_db: float = -55.0):
         self.target = float(target_db)
@@ -245,8 +249,14 @@ class MonoNorm:
 
     def apply(self, x: np.ndarray) -> np.ndarray:
         x = np.asarray(x, np.float32).reshape(-1)
+        prev = float(self.gain_db)
         want = self._want(dbfs(x))
         self.gain_db += 0.45 * (want - self.gain_db)
-        if abs(self.gain_db) < 0.4:
+        if len(x) == 0 or (abs(prev) < 0.4 and abs(self.gain_db) < 0.4):
             return x
-        return x * np.float32(10 ** (self.gain_db / 20.0))
+        g0 = np.float32(10 ** (prev / 20.0))
+        g1 = np.float32(10 ** (self.gain_db / 20.0))
+        if len(x) == 1:
+            return x * g1
+        ramp = np.linspace(g0, g1, len(x), dtype=np.float32)
+        return x * ramp

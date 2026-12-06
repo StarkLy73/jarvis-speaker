@@ -45,6 +45,7 @@ class Trace:
         self.t0 = time.monotonic()
         self.scores = deque()
         self.erle = deque()
+        self.listen = deque()
         self.events = deque(maxlen=8)
         self._lock = threading.Lock()
 
@@ -67,6 +68,14 @@ class Trace:
             self.scores.append((ms, sc, az))
             self._trim(self.scores, ms)
 
+    def note_listen(self, level_db: float, edge: float) -> None:
+        """Уровень кадра, который уходит в слушание, и скачок на стыке с прошлым."""
+        ms = self._ms()
+        point = (ms, round(float(level_db), 1), round(float(edge), 2))
+        with self._lock:
+            self.listen.append(point)
+            self._trim(self.listen, ms)
+
     def note_erle(self, db) -> None:
         ms = self._ms()
         point = (ms, None if db is None else round(float(db), 2))
@@ -88,6 +97,8 @@ class Trace:
 
     def _last_ms(self) -> int:
         last = self.scores[-1][0] if self.scores else 0
+        if self.listen:
+            last = max(last, self.listen[-1][0])
         if self.erle:
             last = max(last, self.erle[-1][0])
         if self.events:
@@ -105,6 +116,7 @@ class Trace:
             cut = view - self.keep_ms
             scores = [p for p in self.scores if p[0] >= cut]
             erle = [p for p in self.erle if p[0] >= cut]
+            listen = [p for p in self.listen if p[0] >= cut]
             events = list(self.events)
         out = dict(live)
         out["now"] = now
@@ -112,5 +124,6 @@ class Trace:
         out["paused"] = paused
         out["scores"] = scores
         out["erle"] = erle
+        out["listen"] = listen
         out["events"] = events
         return out

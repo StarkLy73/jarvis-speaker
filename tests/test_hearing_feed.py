@@ -51,6 +51,16 @@ def test_fired_once_when_detector_starts():
     assert [m["t"] for m in sent].count("fired") == 2
 
 
+def test_second_word_while_tracking_wakes_again():
+    ear = feed.ColumnFeed()
+    sent = []
+    ear.send = sent.append
+    ear.observe(_Step("confirm"))
+    ear.observe(_Step("track"))
+    ear.observe(_Step("confirm"))
+    assert [m["t"] for m in sent].count("fired") == 2
+
+
 def test_phrase_carries_pcm():
     msg = {"t": "phrase", "word": "jarvis", "pcm": base64.b64encode(b"\x01\x02").decode()}
     blob = feed.pack(msg)
@@ -62,5 +72,6 @@ if __name__ == "__main__":
     test_pack_roundtrip()
     test_chunks_keep_tail()
     test_fired_once_when_detector_starts()
+    test_second_word_while_tracking_wakes_again()
     test_phrase_carries_pcm()
     print("ok")

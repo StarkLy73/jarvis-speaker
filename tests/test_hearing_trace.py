@@ -112,6 +112,38 @@ def test_tracking_asks_the_detector_again():
         ear.close()
 
 
+def test_full_word_during_track_starts_again():
+    ear = _ear()
+    ear.detector.score = 0.91
+
+    def feed(*args, **kwargs):
+        return True
+
+    ear.detector.feed = feed
+    ear.mode = "track"
+    ear._last_voice = time.monotonic()
+    try:
+        step = ear.push(np.zeros((960, 4), np.float32))
+        assert step.mode == "confirm"
+        assert ear.mode == "confirm"
+    finally:
+        ear.close()
+
+
+def test_listen_edge_reaches_the_page():
+    ear = _ear()
+    try:
+        ear._note_listen(np.array([100, 120, 110, 130, 100, 120, 110, 130], np.int16))
+        ear._note_listen(np.array([4000, 120, 110, 130, 100, 120, 110, 130], np.int16))
+        snap = ear.glance()
+        assert snap["listen_edge"] > 2
+        assert snap["listen"][-1][2] == snap["listen_edge"]
+        assert snap["rate"] == 48000
+        assert "norm_db" in snap and len(snap["delays"]) == 4
+    finally:
+        ear.close()
+
+
 def test_after_the_word_the_trace_keeps_moving():
     ear = _ear()
     try:
