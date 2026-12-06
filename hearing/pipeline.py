@@ -17,7 +17,7 @@ import numpy as np
 from .aec import MicBank
 from .confirm import POST_MS
 from .delay import RefAlign
-from .doa import analysis_block, delay_and_sum, delay_and_sum_fast, estimate
+from .doa import analysis_block, delay_and_sum, delay_and_sum_fast, estimate, external_energy
 from .dsp import (
     CAPTURE_RATE,
     OUT_RATE,
@@ -32,7 +32,7 @@ from .dsp import (
 )
 from .geom import angle_diff, arrival_delays, beam_angles, positions
 from .leds import DebugRing
-from .refine import AFTER, LEARN, WINDOW, parse_scout, refine_second
+from .refine import AFTER, LEARN, WINDOW, PostFilter, parse_scout, refine_second
 from .trace import Trace, erle_db
 from .wake import LoudWake, WakeWord
 
@@ -135,6 +135,15 @@ class Hearing:
         self.bank = MicBank(self.channels, OUT_RATE)
         self.align = RefAlign(OUT_RATE)
         self.wake_boost = WakeBoost()
+        self.post = PostFilter()
+        self._wake_ref = None
+        self._echo_deg = None
+        self._echo_i = None
+        self._beam_state = {}
+        self._beam_c = 0.0
+        self._side_base = None
+        self._side_hold = None
+        self._side_quiet = 0
         self._echo_n = 0
         self._probe_down = LinearPhaseDecimator()
         self.ear_mic = b""
@@ -313,7 +322,15 @@ class Hearing:
         low_ref = low_ref[-n:]
         self.ear_mic = pcm16(low.mean(axis=1)).tobytes()
         ch = int(np.argmax(np.sum(low * low, axis=0)))
-        aligned, jumped = self.align.feed(low_ref, low[:, ch])
+        # Пока эхо уже снято и поверх него речь, задержку не ищем заново:
+        # голос даёт ложный пик, фильтр начинает вычитать не ту музыку.
+        held = False
+        if self.align.ready:
+            for flt in self.bank.filters:
+                if flt.double_talk and flt.Smic > 4.0 * flt.Sout:
+                    held = True
+                    break
+        aligned, jumped = self.align.feed(low_ref, low[:, ch], freeze=held)
         low_d = self.align.delay_mics(low)
         if jumped:
             # Скачок — это другой буфер вывода, не другая комната. Веса остаются.
@@ -338,17 +355,24 @@ class Hearing:
             out_db = dbfs(clean[:, ch])
             if self.align.ready:
                 talk = any(flt.double_talk for flt in self.bank.filters)
+                where = "—" if self.azimuth is None else f"{math.degrees(self.azimuth) % 360:.0f}°"
+                if self._side_hold is not None:
+                    where += " держу"
+                driver = "—" if self._echo_deg is None else f"{self._echo_deg:.0f}°"
                 log.info(
-                    "Эхо: задержка %d мс, музыка тише на %.1f дБ%s, детектору +%.0f дБ",
+                    "Эхо: задержка %d мс, музыка тише на %.1f дБ%s, луч %s, динамик %s, "
+                    "похожесть %.2f, детектору +%.0f дБ",
                     int(self.align.lag * 1000 / OUT_RATE),
                     mic_db - out_db,
                     ", двойной разговор" if talk else "",
+                    where, driver, self._beam_c,
                     self.wake_boost.gain_db,
                 )
             else:
                 log.info("Эхо: ещё ищу задержку динамика")
         self.proc_rate = OUT_RATE
         self.ear_heard = pcm16(clean.mean(axis=1)).tobytes()
+        self._wake_ref = np.asarray(aligned, np.float32).reshape(-1)
         self.echo_ring.write(clean)
         saved = self.ring
         self.ring = self.echo_ring
@@ -359,7 +383,7 @@ class Hearing:
                     return Step("refine", self.azimuth, word=self.word)
                 return self._finish_refine()
             if self.mode == "listen":
-                return self._listen(clean)
+                return self._listen(clean, aligned, low)
             if self.mode == "confirm":
                 return self._confirm(clean)
             return self._track(clean)
@@ -411,16 +435,86 @@ class Hearing:
             return self.norm.apply(mono)
         return self.norm.once(mono)
 
-    def _listen(self, x: np.ndarray) -> Step:
-        energies = []
+    def _on_cabinet(self, index: int) -> bool:
+        if self._echo_i is None:
+            return False
+        az = float(self.angles[int(index)])
+        echo = float(self.angles[int(self._echo_i)])
+        return (
+            angle_diff(az, echo) <= math.radians(50.0)
+            or angle_diff(az, echo + math.pi) <= math.radians(50.0)
+        )
+
+    def _hold_onset(self, e: np.ndarray, n: int) -> np.ndarray:
+        """Речь сбоку короткая. Как только луч вспыхнул — держим его, пока вспышка не спадёт.
+
+        Иначе остаток музыки с другой стороны забирает луч между слогами,
+        и детектор видит слово одним кадром.
+        """
+        e = np.asarray(e, np.float64)
+        if self._side_base is None or len(self._side_base) != len(e):
+            self._side_base = e.copy()
+            self._side_hold = None
+            self._side_quiet = 0
+        onset = e / (self._side_base + 1e-12)
+        if self._side_hold is not None and self._on_cabinet(self._side_hold):
+            self._side_hold = None
+            self._side_quiet = 0
+        if self._side_hold is not None:
+            if float(onset[self._side_hold]) < 1.5:
+                self._side_quiet += int(n)
+                if self._side_quiet > int(0.45 * self.proc_rate):
+                    self._side_hold = None
+                    self._side_quiet = 0
+            else:
+                self._side_quiet = 0
+        if self._side_hold is None:
+            order = np.argsort(onset)
+            i = int(order[-1])
+            loud = float(e.max())
+            others = np.delete(onset, i)
+            # Вспышка только в одном луче — речь. Общий скачок — громче стала музыка.
+            if (
+                loud > 0.0
+                and float(onset[i]) >= 3.0
+                and float(e[i]) >= 0.35 * loud
+                and (len(others) == 0 or float(np.median(others)) < 1.8)
+                and not self._on_cabinet(i)
+            ):
+                self._side_hold = i
+                self._side_quiet = 0
+            self._side_base = 0.99 * self._side_base + 0.01 * e
+        if self._side_hold is None:
+            return e
+        held = np.zeros_like(e)
+        held[self._side_hold] = max(float(e[self._side_hold]), 1e-6)
+        return held
+
+    def _listen(self, x: np.ndarray, ref=None, raw=None) -> Step:
         n = len(x)
-        for geom in self._geom():
-            delays = geom - geom[0]
-            y = delay_and_sum_fast(x, delays)
-            energies.append(float(np.dot(y, y)))
-        e = np.asarray(energies, np.float64)
+        if self._echo and ref is not None:
+            e, echo_i = external_energy(
+                x, raw, ref, self.angles, self.proc_rate, self._echo_i, self._beam_state,
+            )
+            self._echo_i = echo_i
+            if echo_i is None:
+                self._echo_deg = None
+            else:
+                self._echo_deg = float(math.degrees(self.angles[echo_i]) % 360.0)
+        else:
+            energies = []
+            for geom in self._geom():
+                delays = geom - geom[0]
+                y = delay_and_sum_fast(x, delays)
+                energies.append(float(np.dot(y, y)))
+            e = np.asarray(energies, np.float64)
+        if self._echo:
+            e = self._hold_onset(e, n)
         self.ema = e if self.ema is None else 0.8 * self.ema + 0.2 * e
         self.beam = int(np.argmax(self.ema))
+        got = self._beam_state.get("c") if self._echo else None
+        if got is not None and len(got) > self.beam:
+            self._beam_c = float(got[self.beam])
         geom = self._geom()[self.beam]
         self.delays = np.asarray(geom - geom[0], np.float64)
         self.azimuth = float(self.angles[self.beam])
@@ -462,7 +556,9 @@ class Hearing:
         coarse = self._az_deg()
         t_calc = time.monotonic()
         try:
-            score, deg, pcm = refine_second(clip, ref_clip, noise, self._score_clip)
+            score, deg, pcm = refine_second(
+                clip, ref_clip, noise, self._score_clip, self._echo_deg,
+            )
         except Exception:
             log.exception("уточнение")
             score, deg, pcm = 0.0, 0, None
@@ -513,7 +609,15 @@ class Hearing:
         # При музыке детектор получает остаток после эха, поднятый к обычному
         # уровню слова. Общий нормализатор здесь режет и голос, и остаток вместе.
         if self._echo:
-            out = self.wake_boost.apply(np.asarray(mono, np.float32).reshape(-1))
+            heard_m = np.asarray(mono, np.float32).reshape(-1)
+            ref = self._wake_ref
+            if ref is not None and len(heard_m):
+                if len(ref) >= len(heard_m):
+                    ref = ref[-len(heard_m):]
+                else:
+                    ref = np.pad(ref, (len(heard_m) - len(ref), 0))
+                heard_m = self.post.feed(heard_m, ref)
+            out = self.wake_boost.apply(heard_m)
         else:
             out = self._to16(mono, streaming=True)
         if len(out) == 0:

@@ -99,7 +99,7 @@ class RefAlign:
             out = self._md[start:end].copy()
         return out[:, 0] if flat else out
 
-    def feed(self, ref: np.ndarray, mic: np.ndarray) -> tuple[np.ndarray, bool]:
+    def feed(self, ref: np.ndarray, mic: np.ndarray, freeze: bool = False) -> tuple[np.ndarray, bool]:
         ref = np.asarray(ref, np.float32).reshape(-1)
         mic = np.asarray(mic, np.float32).reshape(-1)
         n = len(ref)
@@ -113,7 +113,12 @@ class RefAlign:
         # когда опора до него дойдёт: до этого недостающий кусок — тишина.
         every = int(self.rate * (0.2 if not self.ready else EVERY_S))
         need_mic = self.win + max(0, -self.lmin)
-        if self._seen >= every and len(self._mic) >= need_mic and len(self._ref) >= self.win // 2:
+        if (
+            not freeze
+            and self._seen >= every
+            and len(self._mic) >= need_mic
+            and len(self._ref) >= self.win // 2
+        ):
             self._seen = 0
             found, conf = self._estimate()
             self.conf = conf

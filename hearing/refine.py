@@ -6,19 +6,38 @@
 """
 from __future__ import annotations
 
+import math
 import os
 
 import numpy as np
 
 from .dsp import decimate_block
-from .geom import SPEED, positions
+from .geom import SPEED, angle_diff, positions
 
 CAPTURE_RATE = 48000
 WINDOW = CAPTURE_RATE          # 1 с
 AFTER = int(0.2 * CAPTURE_RATE)
 LEARN = int(3.0 * CAPTURE_RATE)
-# Динамик стоит с одной стороны квадрата. Эти лучи смотрят в противоположную.
-MUSIC_DEG = (180, 200, 220, 240, 260, 280, 300, 320)
+def look_angles(echo_deg=None) -> tuple:
+    """Лучи каждые 45°. Луч самого динамика в уточнение не берём.
+
+    Ноль градусов — ось +x решётки. Внешняя речь может быть с любой стороны,
+    в том числе под 90° к переду колонки, поэтому дугу «напротив динамика»
+    больше не зашиваем.
+    """
+    base = tuple(range(0, 360, 45))
+    if echo_deg is None:
+        return base
+    echo = math.radians(float(echo_deg) % 360.0)
+    kept = tuple(
+        deg for deg in base
+        if angle_diff(math.radians(deg), echo) > math.radians(22.0)
+    )
+    return kept or base
+
+
+# Все широкие лучи. Направление динамика вычитается в look_angles, когда оно известно.
+MUSIC_DEG = look_angles()
 
 
 def parse_scout(value) -> float:
@@ -130,9 +149,11 @@ def classical_res(beam: np.ndarray, ref: np.ndarray, over: float = 1.0, floor: f
         px[:] = 0.8 * px + 0.2 * pr
         cross[:] = 0.8 * cross + 0.2 * (spec_b * np.conj(spec_r))
         coh = (np.abs(cross) ** 2) / (py * px + 1e-12)
-        echo_like = (coh > 0.35) & (px > 1e-10)
         ratio = pb / (px + 1e-12)
-        beta[echo_like] = 0.98 * beta[echo_like] + 0.02 * np.minimum(ratio[echo_like], 4.0)
+        # Высокая похожесть — это музыка. Речь похожесть роняет, и оценку эха
+        # в этот момент не поднимаем, чтобы не выесть слово.
+        echo_like = (coh > 0.72) & (px > 1e-10)
+        beta[echo_like] = 0.95 * beta[echo_like] + 0.05 * np.minimum(ratio[echo_like], 4.0)
         residual = beta * px
         power_gain = (py - over * residual) / (py + 1e-8)
         gain = np.sqrt(np.clip(power_gain, floor * floor, 1.0)).astype(np.float32)
@@ -142,6 +163,94 @@ def classical_res(beam: np.ndarray, ref: np.ndarray, over: float = 1.0, floor: f
         weight[start:start + nfft] += window * window
     weight = np.maximum(weight[:n], 1e-3)
     return (out[:n] / weight).astype(np.float32)
+
+
+class PostFilter:
+    """Тот же постфильтр, кадр за кадром. На вход и выход — 16 кГц.
+
+    Готовый кусок короче входа, пока не набралось 128 отсчётов. Длина за
+    секунду сходится: остаток дописывается следующим кадром.
+    """
+
+    def __init__(self, over: float = 1.0, floor: float = 0.126):
+        self.over = float(over)
+        self.floor = float(floor)
+        self.nfft = 512
+        self.hop = 128
+        self.window = np.hanning(self.nfft).astype(np.float32)
+        freq = np.fft.rfftfreq(self.nfft, 1.0 / 16000.0)
+        self.voice = ((freq >= 140.0) & (freq <= 4000.0)).astype(np.float32)
+        bins = self.nfft // 2 + 1
+        self.beta = np.full(bins, 1e-3, np.float32)
+        self.py = np.zeros(bins, np.float32)
+        self.px = np.zeros(bins, np.float32)
+        self.cross = np.zeros(bins, np.complex64)
+        self.buf_b = np.zeros(self.nfft, np.float32)
+        self.buf_r = np.zeros(self.nfft, np.float32)
+        self.acc = np.zeros(self.nfft, np.float32)
+        self.wsum = np.zeros(self.nfft, np.float32)
+        self.hold_b = np.zeros(0, np.float32)
+        self.hold_r = np.zeros(0, np.float32)
+
+    def reset(self) -> None:
+        self.__init__(self.over, self.floor)
+
+    def feed(self, beam: np.ndarray, ref: np.ndarray) -> np.ndarray:
+        beam = np.asarray(beam, np.float32).reshape(-1)
+        ref = np.asarray(ref, np.float32).reshape(-1)
+        n = len(beam)
+        if n == 0:
+            return beam
+        if len(ref) < n:
+            ref = np.pad(ref, (n - len(ref), 0))
+        ref = ref[:n]
+        self.hold_b = np.concatenate([self.hold_b, beam])
+        self.hold_r = np.concatenate([self.hold_r, ref])
+        parts = []
+        hop = self.hop
+        while len(self.hold_b) >= hop:
+            parts.append(self._hop(self.hold_b[:hop], self.hold_r[:hop]))
+            self.hold_b = self.hold_b[hop:]
+            self.hold_r = self.hold_r[hop:]
+        if not parts:
+            return np.zeros(0, np.float32)
+        return np.concatenate(parts)
+
+    def _hop(self, chunk_b: np.ndarray, chunk_r: np.ndarray) -> np.ndarray:
+        hop, nfft = self.hop, self.nfft
+        self.buf_b[:-hop] = self.buf_b[hop:]
+        self.buf_r[:-hop] = self.buf_r[hop:]
+        self.buf_b[-hop:] = chunk_b
+        self.buf_r[-hop:] = chunk_r
+        spec_b = np.fft.rfft(self.buf_b * self.window)
+        spec_r = np.fft.rfft(self.buf_r * self.window)
+        if float(np.dot(self.buf_r, self.buf_r)) < 1e-6 * nfft:
+            gain = self.voice
+        else:
+            pb = (np.abs(spec_b) ** 2).astype(np.float32)
+            pr = (np.abs(spec_r) ** 2).astype(np.float32)
+            self.py[:] = 0.8 * self.py + 0.2 * pb
+            self.px[:] = 0.8 * self.px + 0.2 * pr
+            self.cross[:] = 0.8 * self.cross + 0.2 * (spec_b * np.conj(spec_r))
+            coh = (np.abs(self.cross) ** 2) / (self.py * self.px + 1e-12)
+            ratio = pb / (self.px + 1e-12)
+            echo_like = (coh > 0.72) & (self.px > 1e-10)
+            self.beta[echo_like] = (
+                0.95 * self.beta[echo_like] + 0.05 * np.minimum(ratio[echo_like], 4.0)
+            )
+            residual = self.beta * self.px
+            power = (self.py - self.over * residual) / (self.py + 1e-8)
+            gain = np.sqrt(np.clip(power, self.floor * self.floor, 1.0)).astype(np.float32)
+            gain = gain * self.voice
+        restored = np.fft.irfft(spec_b * gain, n=nfft).astype(np.float32) * self.window
+        self.acc += restored
+        self.wsum += self.window * self.window
+        ready = (self.acc[:hop] / np.maximum(self.wsum[:hop], 1e-3)).astype(np.float32)
+        self.acc[:-hop] = self.acc[hop:]
+        self.acc[-hop:] = 0.0
+        self.wsum[:-hop] = self.wsum[hop:]
+        self.wsum[-hop:] = 0.0
+        return ready
 
 
 def _das(residual: np.ndarray, angles: tuple[int, ...]) -> list[np.ndarray]:
@@ -231,24 +340,25 @@ def _pcm(cleaned: np.ndarray) -> np.ndarray:
     return np.clip(cleaned * gain * 32767.0, -32767, 32767).astype(np.int16)
 
 
-def refine_second(mics: np.ndarray, ref: np.ndarray, noise: np.ndarray | None, score_fn):
+def refine_second(mics: np.ndarray, ref: np.ndarray, noise: np.ndarray | None, score_fn, echo_deg=None):
     """Возвращает (оценка, азимут в градусах, pcm int16). pcm is None, если секунда пустая."""
     mics = np.asarray(mics, np.float32)
     ref = np.asarray(ref, np.float32).reshape(-1)
+    angles = look_angles(echo_deg)
     if mics.ndim != 2 or mics.shape[1] != 4 or len(mics) < 4000:
-        return 0.0, MUSIC_DEG[0], None
+        return 0.0, angles[0], None
     weights = None
     if noise is not None and len(noise) >= CAPTURE_RATE // 2:
-        weights = _mvdr_weights(np.asarray(noise, np.float32), MUSIC_DEG)
+        weights = _mvdr_weights(np.asarray(noise, np.float32), angles)
         if weights.size == 0:
             weights = None
     if weights is None:
-        beams = _das(mics, MUSIC_DEG)
+        beams = _das(mics, angles)
     else:
         beams = _apply_weights(mics, weights)
     ref16 = decimate_block(ref[:len(mics)])
     best = 0.0
-    azimuth = MUSIC_DEG[0]
+    azimuth = angles[0]
     pcm = None
     for index, beam in enumerate(beams):
         mic16 = decimate_block(beam)
@@ -261,6 +371,6 @@ def refine_second(mics: np.ndarray, ref: np.ndarray, noise: np.ndarray | None, s
         score = float(score_fn(clip))
         if score > best:
             best = score
-            azimuth = MUSIC_DEG[index]
+            azimuth = angles[index]
             pcm = clip
     return best, azimuth, pcm
