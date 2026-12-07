@@ -1,0 +1,24 @@
+[Unit]
+Description=JARVIS speaker (колонка)
+After=network-online.target sound.target jarvis-hearing.service
+Wants=network-online.target jarvis-hearing.service
+
+[Service]
+Type=simple
+User=jarvis
+WorkingDirectory=/home/jarvis/column
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/home/jarvis/column/speaker
+Environment=JARVIS_STATE_DIR=/var/lib/jarvis
+Environment=JARVIS_SPEAKER_CONFIG=/etc/jarvis/speaker.toml
+Environment=JARVIS_CPU=0,1
+Environment=JARVIS_REF=/run/jarvis/ref.fifo
+Environment=JARVIS_HEARING_SOCK=/run/jarvis/hearing.sock
+ExecStart=/usr/bin/python3 -m jarvis_speaker
+CPUAffinity=0 1
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

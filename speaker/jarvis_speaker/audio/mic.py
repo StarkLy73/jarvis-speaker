@@ -162,7 +162,7 @@ class AlsaMixer:
         v = st.from_db(float(db))
         for c in st.controls:
             n = max(1, len(c["values"]))
-            self.run(["-c", self.card, "-q", "cset", f"numid={c['numid']}", ",".join([str(v)] * n)])
+            self.run(["-c", self.card, "-q", "cset", f"numid={c['numid']}", "--", ",".join([str(v)] * n)])
             c["values"] = [v] * n
         return st.to_db(v)
 
@@ -303,6 +303,7 @@ class MicControl:
         self.saved = self._load()
         self.on_change = None                        # fn(describe()) — сообщить серверу
         self.agc = None                              # AutoGain (agc.py), ставит приложение
+        self.external = False                        # усиление платы держит отдельный слух
 
     def _load(self) -> dict:
         try:
@@ -365,6 +366,8 @@ class MicControl:
         errors = []
         if source == "agc":
             save = False
+        if self.external:
+            ch = {k: v for k, v in ch.items() if k not in ("pga_db", "adc_db")}
         if any(ch.get(k) is not None for k in ("pga_db", "adc_db")):
             self._ensure_mixer()
         with self.lock:

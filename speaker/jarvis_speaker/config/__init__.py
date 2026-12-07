@@ -12,7 +12,7 @@ log = logging.getLogger("config")
 DEFAULTS = {
     "speaker": {"name": "", "room": ""},
     "server": {"host": "", "port": 8765},
-    "audio": {"mic": "auto", "speaker": "auto", "mic_rate": 16000,
+    "audio": {"mic": "auto", "speaker": "auto", "source": "mic", "mic_rate": 16000,
               "chunk_ms": 40, "preroll_ms": 600, "prebuffer_ms": 150, "gain_db": 0.0,
               "volume": 0.5,
               # 0.12.0: системная громкость — регулятор карты вывода ("auto" | "software" | имя,

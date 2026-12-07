@@ -12,6 +12,7 @@ import jarvis_proto as proto
 from jarvis_speaker import __version__, config
 from jarvis_speaker.platform import board, devices
 from jarvis_speaker.audio.audio_in import AudioIn
+from jarvis_speaker.audio.from_hearing import HearingIn, HearingMic, RefFifo
 from jarvis_speaker.audio.audio_out import AudioOut
 from jarvis_speaker.debug.clips import ClipStore
 from jarvis_speaker.audio.levels import read_wav_16k_mono
@@ -60,12 +61,14 @@ class App:
         self._mic_quiet_until = 0.0
         self._follow_stream = None           # поток ответа, после которого слушаем без кодового слова
         self._media_id = None                # сейчас играет радио или своя музыка (tts_start media)
+        self._media_ducked = None            # этот поток приглушён на время слушания
         self._wake_gen = 0                   # меняется при каждом сбросе детектора
-        # сервер 0.17.0+ (welcome/config_update «listen»): кольцо «слушаю» — только после
-        # проверки кодового слова Whisper (wake_ok), перебивание голосом, строгость слова
+        # сервер (welcome/config_update «listen»): строгость слова и перебивание.
+        # Проверку кодового слова колонка не ждёт: «слушаю» — сразу после своего детектора.
         self._listen = {}
         self._shown = None                   # что сейчас показано на кольце и экране
         self._ring_state = None              # кадр кольца (может быть dance при состоянии ready)
+        self._scout_on = False               # слабое слово: кольцо белое, состояние колонки прежнее
         self.dance = False                   # светодиоды в такт музыке («сделай хорошо»)
         self._dance_avg = 0.0
         self._beats = []                     # (секунда песни, цвет) — вспышка, когда песня дойдёт
@@ -141,8 +144,15 @@ class App:
                  "" if self.out_caps.get("probed") else " (не опрошен — по умолчанию)")
         self.sounds = SoundPlayer(spk_dev, self._tone_gain, sc["enabled"],
                                   simulate, is_busy=self.out.is_busy)
+        self._from_hearing = str(a.get("source") or "mic") == "hearing" and not simulate
 
-        self.wake = load_detector(cfg, store.dir)
+        if self._from_hearing:
+            from jarvis_speaker.wake.stub import StubDetector
+            self.wake = StubDetector(store.dir, quiet=True)
+            self.wake.cfg_wake = cfg["wake"]
+            log.info("Кодовое слово считает слух")
+        else:
+            self.wake = load_detector(cfg, store.dir)
         self._deploy = Receiver(store.dir)
         self._remote_wake = False
         self.training = self._load_training()
@@ -152,7 +162,7 @@ class App:
         # микрофоны: сохранённое с сервера (mic.json) поверх speaker.toml
         saved = MicControl(store.dir, a, None).saved
         chans = a.get("mic_channels", "auto")
-        if simulate:
+        if simulate or self._from_hearing:
             chans = 1
         elif str(chans) == "auto":
             chans = card_channels(card_of(mic_dev))
@@ -161,26 +171,34 @@ class App:
         self.barge = BargeDetector(cfg.get("barge") or {}, a["chunk_ms"])
         keep_ms = max(int(a["preroll_ms"]), int(wc0.get("preroll_ms", 2000) or 0),
                       int(self.barge.cfg["preroll_ms"]))
-        self.mic = AudioIn(mic_dev, a["mic_rate"], a["chunk_ms"],
-                           keep_ms, self._on_frame, simulate,
-                           gain_db=saved.get("gain_db", a.get("gain_db", 0.0)),
-                           channels=int(chans), mix=saved.get("mix", a.get("mic_mix", "mean")),
-                           array_cfg=a)
+        if self._from_hearing:
+            self.mic = HearingMic(int(a["chunk_ms"]), int(a["mic_rate"]))
+            self.mic.gain = 10 ** (float(saved.get("gain_db", a.get("gain_db", 0.0))) / 20)
+            log.info("Микрофоны ведёт отдельный слух, кольцо — колонка")
+        else:
+            self.mic = AudioIn(mic_dev, a["mic_rate"], a["chunk_ms"],
+                               keep_ms, self._on_frame, simulate,
+                               gain_db=saved.get("gain_db", a.get("gain_db", 0.0)),
+                               channels=int(chans), mix=saved.get("mix", a.get("mic_mix", "mean")),
+                               array_cfg=a)
+        self._hearing_in = HearingIn(self) if self._from_hearing else None
         self.ring.bearing_fn = self._beam_bearing
         self.ring.led_zero_deg = float(lc.get("zero_deg", 0) or 0)
         self.mic_ctl = MicControl(store.dir, a, mic_dev, self.mic, simulate)
+        self.mic_ctl.external = self._from_hearing
         self.mic_ctl.on_change = lambda d: self.link.send_json("event", name="mic", data=d)
         # PGA по кривой сервера и снятие клиппинга — всегда, в том числе на речи и музыке.
         self.agc = AutoGain(self.mic_ctl)
         self.mic_ctl.agc = self.agc
-        self.mic.agc_hook = self.agc.observe
+        if not self._from_hearing:
+            self.mic.agc_hook = self.agc.observe
         # 0.13.0: эхоподавление — микрофон не слышит то, что играет сама колонка
         self.echo = EchoCanceller(cfg.get("aec") or {}, store.dir, spk_dev, simulate)
         if self.echo.ok:
             self.echo.load_settings()
             self.echo.tap.gain_fn = self._hw_gain
             self.out.tap = self.echo.tap
-            self.mic.echo = self.echo
+            self.mic.echo = None if self._from_hearing else self.echo
             self.echo.on_status = lambda d: self.link.send_json("event", name="aec", data=d)
             log.info("Эхоподавление: %s, профиль «%s»", "включено" if self.echo.enabled else "выключено",
                      self.echo.profile)
@@ -212,7 +230,7 @@ class App:
                 "media_abort": 1,            # 0.10.4: tts_end abort — оборвать (с затуханием)
                 "media_out": self.out_caps,  # 0.10.5: музыка стерео, родная частота, 16/32 бита
                 "media_sync": 1,             # 0.13.6: общий старт и подравнивание нескольких колонок
-                "wake_confirm": 1,           # 0.11.0: «слушаю» только после wake_ok сервера
+                "wake_confirm": 0,           # слово проверяет колонка; «слушаю» не ждёт wake_ok
                 "wake_gate": 1,              # 0.11.0: срабатывание без голоса отбрасывается
                 "barge": 1,                  # умеет старый обрыв по громкости; с 0.13.8 on_frame его не зовёт
                 "wake_feed": 1,              # 0.11.1: обратная связь кодового слова для панели
@@ -245,6 +263,15 @@ class App:
         self.requests = RequestsFs(self)
         self.dialog = Dialog(self)
         self.mic.playing_fn = self.dialog._own_playback
+        if self._from_hearing:
+            ref = RefFifo()
+            prev = self.out.tap
+            def _tap(*args, _prev=prev, _ref=ref):
+                if _prev is not None:
+                    _prev(*args)
+                _ref(*args)
+            self.out.tap = _tap
+            log.info("Опора слуха: %s", ref.path)
         self.protocol = Protocol(self)
 
     def _on_meteo_row(self, row):
@@ -320,7 +347,7 @@ class App:
         return self.dialog.preroll(ms)
 
     def _confirm_mode(self) -> bool:
-        """Сервер сам скажет, когда показывать «слушаю» (wake_ok)."""
+        """Проверка слова только на колонке. Серверный wake_confirm не используется."""
         return self.dialog.confirm_mode()
 
     def _barge_on(self) -> bool:
@@ -484,6 +511,8 @@ class App:
         log.info("Колонка «%s», версия %s", self.name, __version__)
         threading.Thread(target=self._net_loop, daemon=True).start()
         self.mic_ctl.start()
+        if self._hearing_in is not None:
+            self._hearing_in.start()
         self.mic.start()
         self.meteo.start()
         self.tv.start()
@@ -512,6 +541,8 @@ class App:
         self.meteo.stop()
         self.tv.stop()
         self.link.stop()
+        if self._hearing_in is not None:
+            self._hearing_in.stop()
         self.mic.stop()
         self.out.stop()
         self.wake.close()
@@ -557,6 +588,12 @@ class App:
     def _apply_ring(self, shown=None):
         """Кольцо. В режиме dance при простое готовая колонка танцует, разговор — как обычно."""
         shown = self._shown if shown is None else shown
+        # Перепроверка слабого слова не меняет состояние. «Слушаю» и прочие
+        # фазы кольцо забирают себе, готовность — нет, иначе картинка гаснет.
+        if self._scout_on and shown == "ready":
+            return
+        if shown != "ready":
+            self._scout_on = False
         ring = "dance" if self.dance and shown == "ready" else (shown or "ready")
         if ring == self._ring_state:
             return

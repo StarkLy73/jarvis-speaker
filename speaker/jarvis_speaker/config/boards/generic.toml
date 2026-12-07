@@ -1,0 +1,11 @@
+# Профиль «любая другая плата с Linux» (например, Orange Pi).
+# Значения надо уточнить под конкретную плату: либо здесь, либо в [leds]
+# конфига колонки (power_gpio, spi_bus, spi_device).
+[gpio]
+backend = "gpiod"
+chip = "/dev/gpiochip0"
+power_pin = -1         # -1 = питание колец не управляется программно
+
+[spi]
+bus = 0
+device = 0

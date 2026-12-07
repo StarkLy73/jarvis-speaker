@@ -20,6 +20,7 @@ import wave
 
 import numpy as np
 
+from .column import load as load_column
 from .pga import Pga, amixer_apply, samples_from_s32
 from .pipeline import Hearing
 from .ref import SpeakerRef
@@ -49,6 +50,21 @@ def _capture(device: str):
     cmd = ["arecord", "-D", device, "-f", "S32_LE", "-r", str(RATE),
            "-c", str(CHANNELS), "-t", "raw", "-q", "-B", "400000"]
     return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+
+
+def discard_pending(frames: queue.Queue) -> int:
+    """Кадры, снятые пока слово ещё уточнялось.
+
+    Микрофон в это время не останавливается, очередь держит до 8 с.
+    Если отдать их после решения, сервер считает эти секунды уже ожиданием речи.
+    """
+    n = 0
+    while True:
+        try:
+            frames.get_nowait()
+        except queue.Empty:
+            return n
+        n += 1
 
 
 def _drain_err(proc):
@@ -136,25 +152,67 @@ class _Mic:
         self._thread.join(timeout=2)
 
 
+def _pin(spec: str) -> None:
+    if not spec or not hasattr(os, "sched_setaffinity"):
+        return
+    try:
+        want = {int(x) for x in spec.split(",") if x.strip()}
+        use = want & set(os.sched_getaffinity(0))
+        if use:
+            os.sched_setaffinity(0, use)
+            log.info("Слух на ядрах %s", ",".join(str(n) for n in sorted(use)))
+    except (OSError, ValueError):
+        return
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Слух колонки на решётке AC108")
-    p.add_argument("--device", default=DEVICE)
+    p.add_argument("--config", default=None, help="speaker.toml колонки; без флага ищется сам")
+    p.add_argument("--device", default=None)
     p.add_argument("--model-dir", default=None)
     p.add_argument("--word", action="append", default=None, help="имя модели, можно несколько раз")
+    p.add_argument("--threshold", type=float, default=None)
+    p.add_argument("--patience", type=int, default=None)
     p.add_argument("--loud", action="store_true", help="отладка без модели: слово = громкий луч")
     p.add_argument("--no-leds", action="store_true", help="выключить отладочную индикацию кольца")
-    p.add_argument("--card", default="seeed4micvoicec", help="карта amixer для общей PGA")
+    p.add_argument("--card", default=None, help="карта amixer для общей PGA")
     p.add_argument("--out", default="", help="писать моно 16 кГц подтверждённых фраз в wav")
     p.add_argument("--bus", action="store_true",
                    help="отдать фразу на шину колонки и не трогать регулятор карты")
+    p.add_argument("--speaker", action="store_true",
+                   help="отдать фразы колонке JARVIS и не зажигать своё кольцо")
     p.add_argument("--scout", type=float, default=None,
-                   help="порог слабого слова во время музыки, от 0 до 1; иначе JARVIS_WAKE_SCOUT или 0.1")
+                   help="порог слабого слова во время музыки, от 0 до 1; иначе из speaker.toml, JARVIS_WAKE_SCOUT или 0.1")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    col = load_column(args.config)
+    if args.device is None:
+        args.device = col.device or DEVICE
+    if args.card is None:
+        args.card = col.card or "seeed4micvoicec"
+    if args.model_dir is None:
+        args.model_dir = col.model_dir
+    if not args.word:
+        args.word = col.words
+    if col.leds is False or args.speaker:
+        args.no_leds = True
+    if args.speaker:
+        args.bus = False
+    _pin(os.environ.get("JARVIS_CPU", ""))
+    if col.path:
+        log.info("Настройки колонки: %s", col.path)
     try:
-        scout = scout_from_env() if args.scout is None else args.scout
-        hearing = Hearing(leds=not args.no_leds, model_dir=args.model_dir,
-                          names=args.word, loud=args.loud, scout=scout)
+        scout = args.scout
+        if scout is None:
+            scout = col.scout if col.scout is not None else scout_from_env()
+        threshold = args.threshold if args.threshold is not None else col.threshold
+        patience = args.patience if args.patience is not None else col.patience
+        hearing = Hearing(
+            leds=not args.no_leds, model_dir=args.model_dir,
+            names=args.word, loud=args.loud, scout=scout,
+            threshold=0.5 if threshold is None else threshold,
+            patience=1 if patience is None else patience,
+        )
     except ValueError as exc:
         log.error("%s", exc)
         return 1
@@ -165,12 +223,19 @@ def main(argv=None):
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(16000)
-    speaker = SpeakerRef(_ref_path())
+    speaker = SpeakerRef("" if col.aec is False else _ref_path())
     from .probe import Probe
     probe = Probe()
+    probe.glance = hearing.glance
     probe.start()
     edge = None
-    if args.bus:
+    feed = None
+    if args.speaker:
+        from .feed import ColumnFeed
+        feed = ColumnFeed()
+        feed.on_release = hearing.ask_release
+        feed.start()
+    elif args.bus:
         from .edge import Edge
         edge = Edge()
         edge.start()
@@ -190,17 +255,25 @@ def main(argv=None):
                 hearing.on_idle()
                 if edge is not None and hearing.mode == "listen":
                     edge.note_listen()
+                if feed is not None and hearing.mode == "listen":
+                    feed.note_listen()
                 continue
             samples, peak = samples_from_s32(raw, CHANNELS)
             pga.observe(peak)
             step = hearing.push(samples, speaker.take(len(samples)))
             probe.push("mic", hearing.ear_mic)
             probe.push("heard", hearing.ear_heard)
+            probe.push("live", hearing.ear_live)
+            hearing.ear_live = b""
             if edge is not None:
                 if edge.observe(step) == "release":
                     hearing.release()
                 elif step.mode == "listen":
                     edge.note_listen()
+            if feed is not None:
+                feed.observe(step)
+                if hearing.mode == "listen":
+                    feed.note_listen()
             if step.rejected:
                 log.info("Сброс кодового слова")
             if step.phrase is not None and wav is not None:
@@ -211,6 +284,16 @@ def main(argv=None):
                 az = step.azimuth
                 deg = "" if az is None else f", {math.degrees(az) % 360:.0f}°"
                 log.info("Фраза «%s» на сервер%s, %d отсчётов", step.word, deg, len(step.phrase))
+                # Расчёт уточнения блокирует этот цикл на секунды. Очередь за это
+                # время наполняется. Её нельзя слать следом за фразой: сервер примет
+                # запас за уже прошедшее ожидание речи. Дальше — только новый звук,
+                # с того же момента, когда колонка включает «слушаю».
+                stale = discard_pending(mic.frames)
+                if stale:
+                    log.info(
+                        "Пока слово уточнялось, микрофон копил %d мс. Этот звук серверу не уходит",
+                        stale * CHUNK * 1000 // RATE,
+                    )
     except KeyboardInterrupt:
         log.info("Стоп")
     finally:
@@ -220,6 +303,8 @@ def main(argv=None):
             mic.close()
         if edge is not None:
             edge.close()
+        if feed is not None:
+            feed.close()
         hearing.close()
         if wav is not None:
             wav.close()

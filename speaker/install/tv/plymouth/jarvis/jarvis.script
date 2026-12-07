@@ -1,0 +1,41 @@
+# Логотип JARVIS при загрузке: чёрный экран, знак и надпись по центру, мягко «дышит»
+# ореол вокруг кольца. Размер и место — как у заставки Kodi (splash.jpg), чтобы переход
+# от загрузки к Kodi был незаметным. Никаких надписей и строк загрузки.
+
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+
+sw = Window.GetWidth();
+sh = Window.GetHeight();
+f = sh / 1080;                        # в splash.jpg логотип нарисован 1:1 на 1920x1080
+
+logo.image = Image("logo.png");
+logo.w = Math.Int(logo.image.GetWidth() * f);
+logo.h = Math.Int(logo.image.GetHeight() * f);
+logo.sprite = Sprite(logo.image.Scale(logo.w, logo.h));
+logo.x = Window.GetX() + Math.Int((sw - logo.w) / 2);
+logo.y = Window.GetY() + Math.Int((sh - logo.h) / 2);
+logo.sprite.SetPosition(logo.x, logo.y, 2);
+
+# центр кольца в logo.png: по ширине — середина, по высоте — 181 px от верха (make_tv_assets.py)
+halo.image = Image("halo.png");
+halo.s = Math.Int(halo.image.GetWidth() * f);
+halo.sprite = Sprite(halo.image.Scale(halo.s, halo.s));
+halo.sprite.SetPosition(logo.x + Math.Int((logo.w - halo.s) / 2), logo.y + Math.Int(181 * f - halo.s / 2), 1);
+halo.sprite.SetOpacity(0);
+
+t = 0;
+fun refresh() {
+  t++;
+  # 50 кадров в секунду: вдох-выдох за 3 секунды, плавное появление за первую
+  a = 0.25 + 0.25 * Math.Sin(t / 50 * 2 * 3.14159 / 3);
+  if (t < 50) a = a * t / 50;
+  halo.sprite.SetOpacity(a);
+}
+Plymouth.SetRefreshFunction(refresh);
+
+# сообщения, вопросы пароля и строки состояния не показываем
+fun message_callback(text) { }
+Plymouth.SetMessageFunction(message_callback);
+fun display_normal_callback() { }
+Plymouth.SetDisplayNormalFunction(display_normal_callback);

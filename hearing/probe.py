@@ -1,19 +1,23 @@
-"""Две живые дорожки, чтобы слышать колонку с компьютера.
+"""Страница слуха и две живые дорожки.
 
+/ — уверенность детектора, подавление эха, азимут и задержка решения.
+/trace.json — эти же числа, их рисует браузер.
 /mic.wav — четыре микрофона, сведённые в моно 16 кГц, ещё до эха.
-/audio.wav — ровно тот моно, который получает детектор кодового слова.
-Страница с обеими дорожками: /?k=ключ. Так же этот адрес забирает стенд сервера.
+/audio.wav — моно после эха, без луча и без подъёма громкости.
+/listen.wav — моно, которое после пика уходит на сервер: луч и нормализатор.
+Тот же адрес забирает стенд сервера.
 """
 from __future__ import annotations
 
+import json
 import logging
 import queue
-import secrets
 import socket
 import struct
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from pathlib import Path
+from urllib.parse import urlparse
 
 log = logging.getLogger("hearing.probe")
 
@@ -42,9 +46,8 @@ def _wav_header(rate: int = 16000) -> bytes:
 class Probe:
     def __init__(self, port: int = PORT):
         self.port = int(port)
-        self.key = secrets.token_urlsafe(9)
         self.url = ""
-        self._clients: dict[str, list[queue.Queue]] = {"mic": [], "heard": []}
+        self._clients: dict[str, list[queue.Queue]] = {"mic": [], "heard": [], "live": []}
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
 
@@ -61,8 +64,8 @@ class Probe:
             return ""
         self._server.daemon_threads = True
         threading.Thread(target=self._server.serve_forever, name="probe", daemon=True).start()
-        self.url = f"http://{_ip()}:{self.port}/?k={self.key}"
-        log.info("Слушать микрофоны и детектор: %s", self.url)
+        self.url = f"http://{_ip()}:{self.port}/"
+        log.info("Слух, микрофоны и график слова: %s", self.url)
         return self.url
 
     def close(self) -> None:
@@ -109,20 +112,17 @@ class _Handler(BaseHTTPRequestHandler):
         log.debug("%s %s", self.address_string(), fmt % args)
 
     def do_GET(self) -> None:
-        probe = self.owner
-        query = parse_qs(urlparse(self.path).query)
-        got = query.get("k", [""])[0]
-        if not secrets.compare_digest(got, probe.key):
-            self._text(403, b"forbidden\n")
-            return
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
-            page = _PAGE.format(key=probe.key).encode("utf-8")
-            self._text(200, page, "text/html; charset=utf-8")
+            self._text(200, _PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/trace.json":
+            self._json(self.owner)
         elif path == "/mic.wav":
             self._audio("mic")
         elif path in ("/audio.wav", "/heard.wav"):
             self._audio("heard")
+        elif path == "/listen.wav":
+            self._audio("live")
         else:
             self._text(404, b"not found\n")
 
@@ -133,6 +133,16 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _json(self, probe: Probe) -> None:
+        fn = getattr(probe, "glance", None)
+        try:
+            payload = {} if fn is None else fn()
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        except Exception:
+            log.exception("график")
+            body = b"{}"
+        self._text(200, body, "application/json")
 
     def _audio(self, kind: str) -> None:
         item = self.owner._open(kind)
@@ -162,24 +172,4 @@ class _Handler(BaseHTTPRequestHandler):
             self.owner._close(kind, item)
 
 
-_PAGE = """<!doctype html>
-<meta charset="utf-8">
-<title>Слух колонки</title>
-<style>
-body {{ font: 16px sans-serif; margin: 24px; background: #111; color: #eee; }}
-section {{ margin: 18px 0 28px; }}
-audio {{ width: min(640px, 100%); }}
-</style>
-<h1>Эхоподавление</h1>
-<p>Обе дорожки — одна и та же сводка четырёх микрофонов. Вторая без луча и без подъёма громкости.</p>
-<section>
-  <h2>До эхоподавления</h2>
-  <p>Музыка, как её слышат микрофоны.</p>
-  <audio controls src="/mic.wav?k={key}"></audio>
-</section>
-<section>
-  <h2>После эхоподавления</h2>
-  <p>Тот же звук после вычитания того, что играет колонка.</p>
-  <audio controls src="/audio.wav?k={key}"></audio>
-</section>
-"""
+_PAGE = Path(__file__).with_name("trace.html").read_text(encoding="utf-8")

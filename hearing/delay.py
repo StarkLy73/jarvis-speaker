@@ -1,6 +1,6 @@
 """Задержка «отдали в динамик → услышали микрофоном».
 
-Короткий фильтр эха видит только хвост около 80 мс. Буфер aplay длиннее,
+Фильтр эха видит хвост около 160 мс. Буфер aplay длиннее,
 поэтому опора сдвигается на найденную задержку, а фильтру остаётся путь по воздуху.
 """
 from __future__ import annotations
@@ -9,14 +9,17 @@ import math
 
 import numpy as np
 
-# Как в рабочей прошивке: опора может прийти чуть позже микрофона и до 0,9 с раньше.
+# Опора может прийти чуть позже микрофона. Буфер aplay на этой колонке
+# длиннее 0,9 с: более ранний предел ловил ложный пик, и фильтр вычитал не тот звук.
 LMIN_S = -0.100
-LMAX_S = 0.900
+LMAX_S = 2.000
 PRE_S = 0.008
 WIN_S = 1.0
 EVERY_S = 0.5
-CONF = 9.0
+CONF = 8.0
 EARLY_S = 0.025
+# Расхождение меньше этого — дрожание оценки, задержку не трогаем.
+HOLD_S = 0.008
 
 
 class RefAlign:
@@ -36,13 +39,16 @@ class RefAlign:
         self._ref = np.zeros(0, np.float32)
         self._mic = np.zeros(0, np.float32)
         self._fifo = np.zeros(0, np.float32)
+        self.mic_delay = 0
         self._seen = 0
-        self._every = int(self.rate * EVERY_S)
         self._end = 0
+        self._cand = None
+        self._md = np.zeros((0, 1), np.float32)
 
     def reset(self) -> None:
         self.lag = None
         self.delay = 0
+        self.mic_delay = 0
         self.conf = 0.0
         self.ready = False
         self._ref = np.zeros(0, np.float32)
@@ -50,8 +56,49 @@ class RefAlign:
         self._fifo = np.zeros(0, np.float32)
         self._seen = 0
         self._end = 0
+        self._cand = None
+        self._md = np.zeros((0, 1), np.float32)
 
-    def feed(self, ref: np.ndarray, mic: np.ndarray) -> tuple[np.ndarray, bool]:
+    def resume(self) -> None:
+        """Новый кусок после тишины. Найденная задержка остаётся, история — тишина."""
+        keep = max(0, int(self.delay))
+        self._ref = np.zeros(0, np.float32)
+        self._mic = np.zeros(0, np.float32)
+        self._fifo = np.zeros(keep, np.float32)
+        self._seen = 0
+        self._end = keep
+        self._cand = None
+        self._md = np.zeros((0, 1), np.float32)
+
+    def delay_mics(self, mics: np.ndarray) -> np.ndarray:
+        """Если опора позже микрофона, микрофон подождать, чтобы фильтр остался причинным."""
+        mics = np.asarray(mics, np.float32)
+        if mics.ndim == 1:
+            mics = mics[:, None]
+            flat = True
+        else:
+            flat = False
+        dly = int(self.mic_delay)
+        if dly <= 0:
+            return mics[:, 0] if flat else mics
+        if self._md.shape[1] != mics.shape[1]:
+            self._md = np.zeros((0, mics.shape[1]), np.float32)
+        self._md = np.concatenate([self._md, mics], axis=0)
+        cap = dly + len(mics)
+        if len(self._md) > cap:
+            self._md = self._md[-cap:]
+        end = len(self._md) - dly
+        start = end - len(mics)
+        if end <= 0:
+            out = np.zeros_like(mics)
+        elif start < 0:
+            out = np.zeros_like(mics)
+            out[-end:] = self._md[:end]
+        else:
+            out = self._md[start:end].copy()
+        return out[:, 0] if flat else out
+
+    def feed(self, ref: np.ndarray, mic: np.ndarray, freeze: bool = False) -> tuple[np.ndarray, bool]:
         ref = np.asarray(ref, np.float32).reshape(-1)
         mic = np.asarray(mic, np.float32).reshape(-1)
         n = len(ref)
@@ -61,21 +108,53 @@ class RefAlign:
         self._end += n
         self._seen += n
         changed = False
-        # Отрицательный предел — опора новее микрофона. Её уже приняли, микрофон для замера берём раньше.
-        need = self.win + self.lmax - self.lmin
-        if self._seen >= self._every and self._end >= need and len(self._mic) >= self.win - self.lmin:
+        # Секунды истории хватает, чтобы начать искать. Длинный путь появится в окне сам,
+        # когда опора до него дойдёт: до этого недостающий кусок — тишина.
+        every = int(self.rate * (0.2 if not self.ready else EVERY_S))
+        need_mic = self.win + max(0, -self.lmin)
+        if (
+            not freeze
+            and self._seen >= every
+            and len(self._mic) >= need_mic
+            and len(self._ref) >= self.win // 2
+        ):
             self._seen = 0
             found, conf = self._estimate()
             self.conf = conf
-            if found is not None and conf >= CONF:
-                if self.lag is None or abs(found - self.lag) >= int(0.02 * self.rate):
-                    self.lag = int(found)
-                    self.delay = max(0, self.lag - self.pre)
-                    self.ready = True
-                    changed = True
-                else:
-                    self.ready = True
+            changed = self._take_lag(found, conf)
         return self._take(n), changed
+
+    def _apply(self, found: int) -> None:
+        self.lag = int(found)
+        if self.lag >= self.pre:
+            self.delay = self.lag - self.pre
+            self.mic_delay = 0
+        else:
+            self.delay = 0
+            self.mic_delay = self.pre - self.lag
+        self.ready = True
+
+    def _take_lag(self, found: int | None, conf: float) -> bool:
+        """Новую задержку берём целиком и только после повторного замера.
+
+        Раньше оценка уползала на 4 мс за раз. Память фильтра оставалась
+        на старом месте, вычитание переставало попадать, и кривая падала в ноль.
+        """
+        if found is None or conf < CONF:
+            return False
+        if self.lag is None:
+            self._apply(found)
+            self._cand = None
+            return True
+        if abs(found - self.lag) <= int(HOLD_S * self.rate):
+            self._cand = None
+            return False
+        if self._cand is not None and abs(self._cand - found) <= int(0.004 * self.rate):
+            self._apply(int(found))
+            self._cand = None
+            return True
+        self._cand = int(found)
+        return False
 
     def _estimate(self) -> tuple[int | None, float]:
         ahead = -self.lmin
@@ -90,9 +169,9 @@ class RefAlign:
             ref[-len(self._ref):] = self._ref
         else:
             ref = self._ref[-ref_n:]
-        if float(np.dot(ref, ref)) < len(ref) * 1e-6:
+        if float(np.dot(ref, ref)) < len(ref) * 1e-10:
             return None, 0.0
-        if float(np.dot(mic, mic)) < len(mic) * 1e-8:
+        if float(np.dot(mic, mic)) < len(mic) * 1e-12:
             return None, 0.0
         return _gcc(mic, ref, self.lmin, self.lmax, self.rate)
 

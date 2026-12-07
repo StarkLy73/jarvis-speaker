@@ -16,10 +16,14 @@ from typing import TYPE_CHECKING
 import jarvis_proto as proto
 
 from jarvis_speaker.audio.levels import frame_db
+from jarvis_speaker.audio.sounds import HEARD_DB
 from jarvis_speaker.wake import gate as wake_gate
 from jarvis_speaker.wake.confirm import POST_MS, CommandCapture, confirm_pcm
 from jarvis_speaker.wake.level import WakeNorm
 from jarvis_speaker.wake.oww import model_window_samples
+
+DUCK_S = 0.5          # музыка уходит в тишину, когда слово принято поверх неё
+RESTORE_S = 1.0       # и возвращается к прежней громкости после разговора
 
 if TYPE_CHECKING:
     from .app import App
@@ -60,6 +64,7 @@ class Dialog:
         self.app = app
         self.wake_norm = WakeNorm()
         self._pending = None
+        self._heard_cue = False
 
     def abort_turn(self, **facts):
         """Связь потеряна или диалог сорван: гасим всё, что связано с ним."""
@@ -68,11 +73,13 @@ class Dialog:
         app._follow_stream = None
         app._own_stream = None
         app.out.duck_db = 0.0
+        app._media_ducked = None
         app._cancel_all_timers()
         app.out.stop()
         app.turn = None
         app._reset_wake()
         self._drop_beam()
+        self._ask_hearing_release()
         app.resolver.update(phase=None, **facts)
 
 
@@ -88,6 +95,8 @@ class Dialog:
         app._reset_wake()
         if not app._follow_stream:          # продолжение реплики — тот же разговор, луч остаётся
             self._drop_beam()
+            self.restore_media()
+            self._ask_hearing_release()
         app._mic_quiet_until = time.time() + 0.3
 
 
@@ -99,12 +108,14 @@ class Dialog:
             app._follow_stream = None
             app._own_stream = None
             app.out.duck_db = 0.0
+            app._media_ducked = None
             app._turn_db_until = time.time() + 3
             app.out.stop()
             app._cancel_all_timers()
             app.turn = None
             app._reset_wake()
             self._drop_beam()
+            self._ask_hearing_release()
             app.resolver.update(phase=None, error_until=time.time() + 1.5)
             app._set_timer("err", 1.6, app.resolver.refresh)
 
@@ -139,6 +150,11 @@ class Dialog:
         arr = getattr(self.app.mic, "array", None)
         if arr is not None:
             arr.release()
+
+    def _ask_hearing_release(self):
+        ear = getattr(self.app, "_hearing_in", None)
+        if ear is not None:
+            ear.ask_release()
 
     def _beam_on(self) -> bool:
         return getattr(self.app.mic, "array", None) is not None
@@ -208,18 +224,38 @@ class Dialog:
                 log.info("Кодовое слово проигнорировано: состояние изменилось")
                 app.feed.event("ignored", state="изменилось, пока считали")
 
+    def silence_media(self) -> None:
+        """В слушании музыка и речь становятся тише. Поток музыки не трогаем.
+
+        Что играть и когда остановить — решает сервер. Колонка только уводит
+        громкость в тишину и после разговора возвращает её на место.
+        """
+        app = self.app
+        sid = app._media_id
+        cur = app.out.playing_id()
+        if sid:
+            log.info("Слушаю: музыка затихает за %.1f с", DUCK_S)
+            app._media_ducked = sid
+            app.out.fade_gain(0.0, DUCK_S, sid)
+        if cur and cur != sid:
+            log.info("Слушаю: речь затихает за %.1f с", DUCK_S)
+            app.out.fade_gain(0.0, DUCK_S, cur)
+
+
+    def restore_media(self) -> None:
+        """Вернуть приглушённую музыку к той громкости, с которой она играла."""
+        app = self.app
+        sid = app._media_ducked
+        if not sid or app._media_id != sid or app.out.playing_id() != sid:
+            return
+        log.info("Музыка возвращается к прежней громкости за %.0f с", RESTORE_S)
+        app.out.fade_gain(1.0, RESTORE_S, sid)
+        app._media_ducked = None
+
+
     def _open_turn(self, det, remote, heard):
         app = self.app
-        if app._media_playing():
-            if app._confirm_mode() and not remote:
-                # пока сервер проверяет слово, музыка только тише (человека слышно);
-                # подтвердит — поставит её на паузу сам, не подтвердит — громкость вернётся
-                app.out.duck_db = float(app.cfg["wake"].get("duck_db", -18.0))
-            else:
-                # музыка замолкает сразу: человека должно быть слышно (сервер поставит её на паузу)
-                log.info("Кодовое слово поверх музыки: останавливаю звук")
-                app._media_id = None
-                app.out.stop()
+        self.silence_media()
         if remote and not heard:
             app._start_turn("panel")
             app.feed.event("fire", word="panel", turn=app.turn["id"])
@@ -312,13 +348,44 @@ class Dialog:
             log.debug("Звук срабатывания не отправлен: %s", e)
 
 
-    def start_turn(self, word="", follow_up=False, style=None, style_p=None, barge=False):
+    def open_from_hearing(self, word: str, phrase: bytes, score: float = 0.0):
+        """Слух уже проверил слово и собрал фразу. Колонка открывает диалог и рисует кольцо."""
         app = self.app
+        size = app.mic.frame_bytes
+        frames = []
+        for i in range(0, len(phrase) - size + 1, size):
+            frames.append(phrase[i:i + size])
+        if frames:
+            app.mic.wake_level_db = frame_db(frames[-1])
+            for frame in frames:
+                app.mic.remember(frame)
+        with app._lock:
+            interrupt = self._own_playback()
+            if app.turn is not None and not interrupt:
+                return
+            if not interrupt and not app._can_listen() and not self._heard_cue:
+                log.info("Фраза слуха проигнорирована: колонка в «%s»", app.resolver.state)
+                return
+            if interrupt:
+                sid = app._own_stream or app.out.playing_id()
+                log.info("Слух поверх ответа%s", f" «{word}»" if word else "")
+                app.out.stop()
+                if sid:
+                    app.link.send_json("playback_done", id=sid, aborted=True)
+                app._cancel_all_timers()
+                app.turn = None
+            if hasattr(app.wake, "score"):
+                app.wake.score = float(score)
+            self.silence_media()
+            self.start_turn(word or getattr(app.wake, "name", "") or "jarvis", frames=frames)
+
+    def start_turn(self, word="", follow_up=False, style=None, style_p=None, barge=False,
+                   frames=None):
+        app = self.app
+        self.silence_media()                # слушание всегда тише музыки и речи ассистента
         app.tv.on_interrupt()               # прежний ответ на экране больше не печатается
         tid = proto.new_id()
-        verify = (app._confirm_mode() and not follow_up and not barge
-                  and word not in ("panel", "manual"))
-        app.turn = {"id": tid, "streaming": True, "confirmed": not verify, "stopped": False,
+        app.turn = {"id": tid, "streaming": True, "confirmed": True, "stopped": False,
                      "barge": barge, "ack": True}
         app._follow_stream = None
         app._own_stream = None
@@ -337,11 +404,12 @@ class Dialog:
                 log.info("Громкость ответа на эту реплику: %+.0f дБ («%s»%s)", app._turn_db, word,
                          f", {style}" if style else "")
             if style and (wc.get("style_ack", {}) or {}).get(style) is False:
-                app.turn["ack"] = False
-                if not verify:
-                    app.resolver.skip_next_ack()    # «ответить без звукового сигнала»
+                app.turn["ack"] = False          # «ответить без звукового сигнала»
         a = app.cfg["audio"]
-        if barge:
+        if frames is not None:
+            pre = frames
+            self._show_listening(word, style, tid, hearing=True)
+        elif barge:
             # громкий голос уже звучит: серверу — и его начало
             pre = app._preroll(int(app.barge.cfg["preroll_ms"]))
             log.info("Слушаю того, кто перебил, диалог %s", tid)
@@ -351,18 +419,10 @@ class Dialog:
             pre = app._preroll(int(app.cfg["dialog"]["follow_up_preroll_ms"]))
             log.info("Продолжение разговора: слушаю без кодового слова, диалог %s", tid)
             app.resolver.update(phase="listen")
-        elif verify:
-            # всё кодовое слово целиком и то, что сказано сразу за ним, — одной записью:
-            # Whisper слышит «Джарвис, включи свет» как одну фразу. Кольцо пока не меняется
-            pre = app._preroll(int(app.cfg["wake"].get("preroll_ms", 2000)))
-            log.info("Кодовое слово%s%s, диалог %s: жду проверки сервера", f" «{word}»" if word else "",
-                     f" ({style})" if style else "", tid)
-            app.resolver.update(phase="verify")
         else:
-            pre = app._preroll(int(a["preroll_ms"]))
-            log.info("Кодовое слово%s%s, диалог %s", f" «{word}»" if word else "",
-                     f" ({style})" if style else "", tid)
-            app.resolver.update(phase="wake")
+            # слово целиком и то, что сказано сразу за ним: сервер слышит фразу с начала
+            pre = app._preroll(int(app.cfg["wake"].get("preroll_ms", 2000)))
+            self._show_listening(word, style, tid)
         msg = {"turn": tid, "rate": a["mic_rate"],
                "wake_word": "barge" if barge else ("follow_up" if follow_up else (word or app.wake.name)),
                "preroll_ms": len(pre) * a["chunk_ms"]}
@@ -391,8 +451,6 @@ class Dialog:
         app.link.send_json("turn_start", **msg)
         for f in pre:
             app.link.send_binary(f)
-        if not follow_up and not verify:
-            app._set_timer("wake", 0.5, lambda: app._wake_to_listen(tid))
         app._set_timer("maxlisten", app.cfg["timeouts"]["listen_max_s"],
                         lambda: app._on_timeout(tid, "listen_timeout"))
 
@@ -497,8 +555,75 @@ class Dialog:
     # ================= сообщения сервера =================
 
 
+    def show_weak(self, score: float) -> None:
+        """Слабое слово во время музыки. Кольцо показывает оценку, «слушаю» ещё нет.
+
+        Музыка не приглушается и тон не играет: слово пока только проверяется.
+        """
+        app = self.app
+        try:
+            score = max(0.0, min(1.0, float(score)))
+        except (TypeError, ValueError):
+            score = 0.0
+        with app._lock:
+            if app.turn is not None or app.resolver.state != "ready":
+                return
+            app._scout_on = True
+            app.ring.scout = score
+            app._ring_state = "scout"
+        app.ring.set_state("scout", fade=0.25)
+        log.info("Слабое слово, оценка %.2f: шесть белых", score)
+
+    def clear_scout(self) -> None:
+        """Перепроверка не подтвердила слово: белые гаснут, кольцо возвращается."""
+        app = self.app
+        with app._lock:
+            if not app._scout_on:
+                return
+            app._scout_on = False
+            app._ring_state = None
+        app._apply_ring()
+
+    def cue_heard(self, word: str = "") -> None:
+        """Детектор только что сработал. Кольцо и тон — сразу, фраза приедет следом."""
+        app = self.app
+        with app._lock:
+            if self._heard_cue or app.turn is not None or not app._can_listen():
+                return
+            self._heard_cue = True
+            self.silence_media()
+        log.info("Детектор «%s»: слушаю", word or "слово")
+        app.resolver.update(phase="listen")
+        if app.cfg["sounds"].get("wake_ack", True):
+            app.sounds.play("heard", extra_db=HEARD_DB)
+
+    def drop_heard_cue(self) -> None:
+        """Проверка сдвигов не прошла: тон уже был, кольцо возвращаем в покой."""
+        app = self.app
+        with app._lock:
+            cued = self._heard_cue
+            self._heard_cue = False
+            if cued and app.turn is None and app.resolver.facts()["phase"] == "listen":
+                app.resolver.update(phase=None)
+                self.restore_media()
+
+    def _show_listening(self, word, style, tid, hearing=False):
+        """Кольцо «слушаю». Тон уже сыгран в момент детектора, второй раз не повторяем."""
+        app = self.app
+        where = " от слуха" if hearing else ""
+        log.info("Кодовое слово%s%s%s, диалог %s: сервер слушает",
+                 where, f" «{word}»" if word else "", f" ({style})" if style else "", tid)
+        already = self._heard_cue
+        self._heard_cue = False
+        app.resolver.update(phase="listen")
+        if already:
+            return
+        if app.turn.get("ack", True) and app.cfg["sounds"].get("wake_ack", True):
+            app.sounds.play("heard", extra_db=HEARD_DB)
+
+
     def on_wake_ok(self, m):
-        """Сервер подтвердил кодовое слово (Whisper): теперь можно показать «слушаю»."""
+        """Старый сервер ещё присылает wake_ok. Слово уже принято на колонке."""
         app = self.app
         tr = app.turn
         if not tr or m.get("turn") != tr["id"] or tr.get("confirmed"):
@@ -549,6 +674,8 @@ class Dialog:
             app._own_stream = None
         if stream_id and stream_id == app._media_id:
             app._media_id = None
+        if stream_id and stream_id == app._media_ducked:
+            app._media_ducked = None
         with app._lock:
             follow = stream_id and stream_id == app._follow_stream
             if app.resolver.facts()["phase"] == "speak":
@@ -570,9 +697,8 @@ class Dialog:
 
 
     def confirm_mode(self) -> bool:
-        """Сервер сам скажет, когда показывать «слушаю» (wake_ok)."""
-        app = self.app
-        return bool(app._listen.get("wake_confirm"))
+        """Проверка слова только на колонке. Флаг сервера wake_confirm не ждём."""
+        return False
 
 
     def barge_on(self) -> bool:

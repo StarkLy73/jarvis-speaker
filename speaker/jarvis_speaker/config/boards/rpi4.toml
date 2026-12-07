@@ -1,0 +1,8 @@
+# Профиль платы: Raspberry Pi 4 (и другие Raspberry Pi)
+[gpio]
+backend = "gpiozero"
+power_pin = 5          # BCM-номер пина питания колец с APA102
+
+[spi]
+bus = 0
+device = 1

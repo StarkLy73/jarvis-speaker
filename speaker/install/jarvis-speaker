@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# Управление колонкой JARVIS:  jarvis-speaker <команда>
+SERVICE=jarvis-speaker
+APP=/opt/jarvis-speaker
+STATE=/var/lib/jarvis
+SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"
+
+case "${1:-help}" in
+  status)  systemctl status "$SERVICE" --no-pager ;;
+  logs)    journalctl -u "$SERVICE" -f -n 60 -o cat ;;
+  wake)
+    # файл-триггер надёжнее сигнала (systemctl kill задевает и arecord, и aplay)
+    $SUDO touch /var/lib/jarvis/wake || { echo "Не удалось создать /var/lib/jarvis/wake"; exit 1; }
+    echo "Кодовое слово имитировано. Ответ колонки:"
+    sleep 1.5
+    journalctl -u "$SERVICE" --since "-4s" -o cat --no-pager | grep -E "Кодовое|проигнорир|Состояние" || \
+      echo "  (в журнале ничего нет: служба запущена? jarvis-speaker status)" ;;
+  wake-test)
+    echo "Останавливаю службу на время проверки (микрофон нужен одному процессу)..."
+    $SUDO systemctl stop "$SERVICE"
+    ( cd "$APP/speaker" && JARVIS_SPEAKER_CONFIG=/etc/jarvis/speaker.toml JARVIS_STATE_DIR=/var/lib/jarvis \
+        "$APP/venv/bin/python" -m jarvis_speaker --wake-test )
+    echo "Запускаю службу обратно"; $SUDO systemctl start "$SERVICE" ;;
+  wake-file)
+    shift
+    [ $# -gt 0 ] || { echo "Использование: jarvis-speaker wake-file запись.wav [...]"; exit 1; }
+    files=(); for f in "$@"; do files+=("$(readlink -f "$f")"); done
+    cd "$APP/speaker" && JARVIS_SPEAKER_CONFIG=/etc/jarvis/speaker.toml JARVIS_STATE_DIR=/var/lib/jarvis \
+      "$APP/venv/bin/python" -m jarvis_speaker --wake-file "${files[@]}" ;;
+  volume)
+    # громкость колонки: одна на ответы, радио, будильники и системные тоны
+    show() {
+      if $SUDO test -f "$STATE/volume.json"; then
+        $SUDO cat "$STATE/volume.json" | sed -E 's/.*"volume": *([0-9.]+).*/\1/' |
+          awk '{printf "Громкость колонки: %d%%\n", $1*100+0.5}'
+      else
+        echo "Громкость ещё не менялась: берётся [audio] volume из конфига"
+      fi
+    }
+    if [ -z "${2:-}" ]; then show; exit 0; fi
+    systemctl is-active --quiet "$SERVICE" || { echo "Служба не запущена: jarvis-speaker start"; exit 1; }
+    printf '%s' "$2" | $SUDO tee "$STATE/volume.request" >/dev/null
+    sleep 1; show ;;
+  mic)
+    # чувствительность микрофонов: jarvis-speaker mic [pga ДБ | adc ДБ | gain ДБ | mix mean|1..4]
+    systemctl is-active --quiet "$SERVICE" || { echo "Служба не запущена: jarvis-speaker start"; exit 1; }
+    $SUDO rm -f "$STATE/mic.info"
+    printf '%s %s' "${2:-}" "${3:-}" | $SUDO tee "$STATE/mic.request" >/dev/null
+    for _ in $(seq 1 10); do
+      sleep 0.3
+      if $SUDO test -s "$STATE/mic.info"; then
+        $SUDO cat "$STATE/mic.info" | "$APP/venv/bin/python" -c '
+import json, sys
+d = json.load(sys.stdin)
+m = d["mixer"]
+print("Каналов:", m["channels"], "| сведение:", "среднее живых" if m["mix"] == "mean" else "микрофон " + m["mix"])
+if m["levels"]:
+    print("Уровни каналов, дБ:", ", ".join(f"{i + 1}: {v:.0f}" + ("" if a else " (молчит)") for i, (v, a) in enumerate(zip(m["levels"], m["alive"]))))
+for k, v in d["alsa"].items():
+    print(("Усиление PGA" if k == "pga" else "Цифровое AC108") + ": %s %s (от %s до %s)" % (v["db"], v["unit"], v["min_db"], v["max_db"]))
+print("Цифровое колонки:", d["gain_db"], "дБ")
+if d.get("alsa_error"): print("Микшер:", d["alsa_error"])
+if d.get("error"): print("Ошибка:", d["error"])'
+        exit 0
+      fi
+    done
+    echo "Служба не ответила. Журнал: jarvis-speaker logs"; exit 1 ;;
+  aec)
+    # эхоподавление: jarvis-speaker aec [calibrate | reset | on | off]
+    systemctl is-active --quiet "$SERVICE" || { echo "Служба не запущена: jarvis-speaker start"; exit 1; }
+    $SUDO rm -f "$STATE/aec.info"
+    printf '%s' "${2:-}" | $SUDO tee "$STATE/aec.request" >/dev/null
+    [ "${2:-}" = "calibrate" ] && echo "Подстройка: колонка сыграет два свипа (~7 с), в комнате лучше не шуметь…"
+    for _ in $(seq 1 40); do
+      sleep 0.3
+      if $SUDO test -s "$STATE/aec.info"; then
+        $SUDO cat "$STATE/aec.info" | "$APP/venv/bin/python" -c '
+import json, sys
+d = json.load(sys.stdin)
+if not d.get("available"): print("Эхоподавление недоступно:", d.get("reason")); sys.exit()
+st = {"off": "выключено", "idle": "ждёт звука", "searching": "ищет задержку", "learning": "учится",
+      "ok": "работает", "calibrating": "подстройка"}.get(d["state"], d["state"])
+print("Эхоподавление:", st, "| профиль:", d["profile"], "| опорный:", d["reference"])
+print("Задержка:", d["delay_ms"], "мс | дрейф:", d.get("drift_ppm"), "ppm | хвост:", d["tail_ms"], "мс | подавление:", d["erle_db"], "дБ")
+c = d.get("calib") or {}
+if c.get("error"): print("Подстройка не удалась:", c["error"])
+elif c:
+    print("Подстройка: связь %+.1f дБ, предел линейной модели %.0f дБ (громко %s), фон %s дБ" % (
+        c["coupling_db"], c["ceiling_db"], c.get("ceiling_loud_db"), c["noise_db"]))
+    if c.get("mics_db"): print("Эхо в микрофонах, дБ над фоном:", c["mics_db"])
+    for a in c.get("advice", []): print(" •", a)'
+        exit 0
+      fi
+    done
+    echo "Служба не ответила. Журнал: jarvis-speaker logs"; exit 1 ;;
+  meteo)
+    # метеостанция: найденные датчики, последний замер, калибровка, очередь
+    systemctl is-active --quiet "$SERVICE" || { echo "Служба не запущена: jarvis-speaker start"; exit 1; }
+    $SUDO rm -f "$STATE/meteo.info"
+    $SUDO touch "$STATE/meteo.request"
+    for _ in $(seq 1 10); do
+      sleep 0.3
+      if $SUDO test -s "$STATE/meteo.info"; then
+        $SUDO cat "$STATE/meteo.info" | "$APP/venv/bin/python" -c '
+import json, sys, time
+d = json.load(sys.stdin)
+if not d["enabled"]:
+    print("Метеостанция выключена ([meteo] enabled = false)"); sys.exit()
+names = []
+for k, v in d["sensors"].items():
+    if v.get("simulated"):
+        names.append("ЗАГЛУШКА (" + ", ".join(v["gives"]) + ")")
+        continue
+    names.append(k.upper() + " (" + v["addr"] + ")" + ("" if v["ok"] else " — не отвечает"))
+print("Датчики:", ", ".join(names) or "не найдены")
+if d.get("stub"):
+    print("Внимание: показания", ", ".join(d["stub"]), "не настоящие — [meteo] stub в speaker.toml")
+if d.get("error"):
+    print("Ошибка:", d["error"])
+L = d.get("last")
+if L:
+    parts = []
+    if L.get("t") is not None: parts.append("%.1f °C" % L["t"])
+    if L.get("rh") is not None: parts.append("%.0f %%" % L["rh"])
+    if L.get("p") is not None: parts.append("%.2f кПа" % L["p"])
+    if L.get("co2") is not None: parts.append("CO2 %.0f ppm" % L["co2"])
+    print("Последний замер", time.strftime("%H:%M:%S", time.localtime(L["ts"])) + ":", ", ".join(parts))
+else:
+    print("Замеров ещё нет: первый — через", d["interval_s"], "с после запуска")
+c = d["calib"]
+print("Калибровка (смещения): t %+g °C, влажность %+g %%, давление %+g кПа, CO2 %+g ppm" % (c["t"], c["rh"], c["p"], c["co2"]))
+print("Замер раз в", d["interval_s"], "с; ждут отправки серверу:", d["queued"])
+if d.get("clock_synced") is False:
+    print("Часы колонки не синхронизированы (нет интернета?): время замеров поправит сервер")'
+        exit 0
+      fi
+    done
+    echo "Служба не ответила. Журнал: jarvis-speaker logs"; exit 1 ;;
+  update-log)
+    # обновления с сервера: журнал помощника установки и последний итог
+    $SUDO tail -n 40 "$STATE/update/apply.log" 2>/dev/null || echo "Обновлений с сервера ещё не было"
+    for f in result.json result.reported.json; do
+      $SUDO test -f "$STATE/update/$f" && { echo; echo "Итог:"; $SUDO cat "$STATE/update/$f"; break; }
+    done ;;
+  training)
+    # режим обучения: монитор без срока для стенда сервера, кодовое слово молчит
+    arg="${2:-on}"
+    systemctl is-active --quiet "$SERVICE" || { echo "Служба не запущена: jarvis-speaker start"; exit 1; }
+    printf '%s' "$arg" | $SUDO tee "$STATE/training.request" >/dev/null
+    sleep 1.5
+    if [ "$arg" = off ] || [ "$arg" = 0 ]; then echo "Режим обучения выключен."; exit 0; fi
+    if $SUDO test -s "$STATE/monitor.url"; then
+      echo "Режим обучения включён. Стенд сервера подключится сам; вручную:"
+      echo; echo "  $($SUDO cat "$STATE/monitor.url")"; echo
+      echo "Выключить: jarvis-speaker training off (или кнопкой в панели сервера)"
+    else
+      echo "Служба не ответила. Журнал: jarvis-speaker logs"; exit 1
+    fi ;;
+  monitor)
+    # страница для браузера компьютера: звук микрофона, уровни, оценки детектора
+    arg="${2:-}"
+    systemctl is-active --quiet "$SERVICE" || { echo "Служба не запущена: jarvis-speaker start"; exit 1; }
+    $SUDO rm -f "$STATE/monitor.url"
+    printf '%s' "$arg" | $SUDO tee "$STATE/monitor.request" >/dev/null
+    if [ "$arg" = off ] || [ "$arg" = 0 ]; then echo "Монитор выключается."; exit 0; fi
+    for _ in $(seq 1 20); do
+      sleep 0.3
+      if $SUDO test -s "$STATE/monitor.url"; then
+        echo "Откройте на компьютере (в той же сети):"
+        echo; echo "  $($SUDO cat "$STATE/monitor.url")"; echo
+        echo "Монитор выключится сам через ${arg:-30} мин; раньше: jarvis-speaker monitor off"
+        exit 0
+      fi
+    done
+    echo "Служба не ответила. Журнал: jarvis-speaker logs"; exit 1 ;;
+  inject)
+    # подставить запись вместо микрофона: весь путь, как будто фразу сказали вслух
+    f="${2:-}"
+    [ -f "$f" ] || { echo "Использование: jarvis-speaker inject запись.wav"; exit 1; }
+    $SUDO cp "$f" "$STATE/inject.wav.tmp" && $SUDO mv "$STATE/inject.wav.tmp" "$STATE/inject.wav"
+    echo "Запись подставлена. Что услышала колонка:"
+    sleep 3
+    journalctl -u "$SERVICE" --since "-5s" -o cat --no-pager | grep -E "Подставлена|Кодовое|Почти|Распознано|Состояние" || \
+      echo "  (в журнале ничего нет: служба запущена? jarvis-speaker status)" ;;
+  snapshot)
+    $SUDO touch "$STATE/snapshot.request"; sleep 1
+    echo "Последние 10 с сохранены в $STATE/clips:"; $SUDO ls -t "$STATE/clips" | head -1 ;;
+  clips)
+    $SUDO ls -lt "$STATE/clips" 2>/dev/null | head -${2:-20} || echo "Записей нет"
+    echo; echo "Скопировать на компьютер:  scp -r $(id -un)@$(hostname -I | cut -d' ' -f1):$STATE/clips ."
+    echo "(или откройте монитор: jarvis-speaker monitor)" ;;
+  restart) $SUDO systemctl restart "$SERVICE" && echo "Перезапущено." ;;
+  stop)    $SUDO systemctl stop "$SERVICE" ;;
+  start)   $SUDO systemctl start "$SERVICE" ;;
+  config)
+    $SUDO "${EDITOR:-nano}" /etc/jarvis/speaker.toml
+    read -r -p "Перезапустить колонку, чтобы применить? [Y/n] " a
+    case "$a" in n|N) ;; *) $SUDO systemctl restart "$SERVICE" ;; esac ;;
+  doctor)
+    cd "$APP/speaker" && JARVIS_SPEAKER_CONFIG=/etc/jarvis/speaker.toml JARVIS_STATE_DIR=/var/lib/jarvis \
+      "$APP/venv/bin/python" -m jarvis_speaker --doctor ;;
+  demo)
+    echo "Останавливаю службу на время показа..."; $SUDO systemctl stop "$SERVICE"
+    ( cd "$APP/speaker" && JARVIS_SPEAKER_CONFIG=/etc/jarvis/speaker.toml JARVIS_STATE_DIR=/var/lib/jarvis \
+        "$APP/venv/bin/python" -m jarvis_speaker --demo )
+    $SUDO systemctl start "$SERVICE" ;;
+  bootanim)
+    # проверить анимацию загрузки без перезагрузки: 10 с анимации, затем передача кольца службе
+    echo "Останавливаю службу и показываю анимацию загрузки (10 с)..."
+    $SUDO systemctl stop "$SERVICE"
+    $SUDO systemctl start jarvis-bootanim || { echo "Служба jarvis-bootanim не установлена? Переустановите: install.sh"; $SUDO systemctl start "$SERVICE"; exit 1; }
+    sleep 10
+    echo "Запускаю службу колонки: она должна подхватить кольцо без мигания"
+    $SUDO systemctl start "$SERVICE"
+    sleep 3
+    journalctl -u jarvis-bootanim -b -n 3 -o cat --no-pager ;;
+  tv)
+    # телевизор: Kodi на этой Pi (ставится install.sh --tv)
+    if ! systemctl cat jarvis-tv >/dev/null 2>&1; then
+      echo "Телевизор не установлен. Поставить: sudo bash install/install.sh --tv (из пакета колонки)"; exit 1
+    fi
+    case "${2:-status}" in
+      on)
+        $SUDO rm -f "$STATE/tv/off"
+        echo "Телевизор включён: Kodi запустится, когда к HDMI подключён монитор." ;;
+      off)
+        $SUDO mkdir -p "$STATE/tv" && $SUDO touch "$STATE/tv/off"
+        $SUDO systemctl stop jarvis-tv
+        echo "Телевизор выключен (колонка работает). Включить: jarvis-speaker tv on" ;;
+      restart) $SUDO systemctl restart jarvis-tv && echo "Kodi перезапущен." ;;
+      logs) journalctl -u jarvis-tv -u jarvis-tv-watch -f -n 40 -o cat ;;
+      desktop)
+        # рабочий стол Linux и Kodi делят один HDMI: экран у кого-то одного
+        case "${3:-}" in
+          off)
+            $SUDO systemctl set-default multi-user.target >/dev/null
+            $SUDO systemctl stop display-manager 2>/dev/null
+            $SUDO systemctl reset-failed jarvis-tv 2>/dev/null
+            $SUDO systemctl start --no-block jarvis-tv
+            echo "Рабочий стол выключен, экран отдан Kodi (и после перезагрузки тоже)." ;;
+          on)
+            $SUDO systemctl stop jarvis-tv
+            $SUDO systemctl set-default graphical.target >/dev/null
+            $SUDO systemctl start display-manager
+            echo "Рабочий стол включён, Kodi не запускается. Вернуть Kodi: jarvis-speaker tv desktop off" ;;
+          *)
+            if [ "$(systemctl get-default)" = graphical.target ] || systemctl is-active --quiet display-manager; then
+              echo "Рабочий стол Linux: включён — экран у него, Kodi не запускается (выключить: jarvis-speaker tv desktop off)"
+            else
+              echo "Рабочий стол Linux: выключен — экран у Kodi (включить: jarvis-speaker tv desktop on)"
+            fi ;;
+        esac ;;
+      kodi-log) $SUDO tail -n "${3:-60}" "$(getent passwd "$(systemctl show -p User --value jarvis-tv)" | cut -d: -f6)/.kodi/temp/kodi.log" ;;
+      status|*)
+        mon="нет"
+        for f in /sys/class/drm/card*-HDMI-A-*/status; do
+          [ "$(cat "$f" 2>/dev/null)" = connected ] && mon="подключён ($(basename "$(dirname "$f")"))"
+        done
+        echo "Монитор/ТВ по HDMI: $mon"
+        if $SUDO test -e "$STATE/tv/off"; then echo "Телевизор выключен вручную (jarvis-speaker tv on — включить)"; fi
+        if [ "$(systemctl get-default)" = graphical.target ] || systemctl is-active --quiet display-manager; then
+          echo "Экран занят рабочим столом Linux: Kodi не запустится. Отдать экран Kodi: jarvis-speaker tv desktop off"
+        fi
+        echo "Kodi: $(systemctl is-active jarvis-tv)   сторож HDMI: $(systemctl is-active jarvis-tv-watch)"
+        journalctl -u jarvis-speaker --since "-10min" -o cat --no-pager | grep -E "ТВ:" | tail -n 5 ;;
+    esac ;;
+  version) "$APP/venv/bin/python" -c "import sys; sys.path.insert(0,'$APP/speaker'); import jarvis_speaker; print(jarvis_speaker.__version__)" ;;
+  *)
+    cat <<'HELP'
+Команды:
+  status    состояние службы
+  logs      журнал в реальном времени (Ctrl+C - выйти)
+  wake      разбудить колонку без голоса
+  wake-test живые оценки кодового слова с микрофона, подбор порога (служба на время останавливается)
+  wake-file проверить WAV-записи: jarvis-speaker wake-file a.wav b.wav
+  monitor [мин|off]  страница для браузера: слушать микрофон, уровни, оценки (по умолчанию 30 мин)
+  mic [pga|adc|gain ДБ | mix mean|1..4]  чувствительность и каналы микрофонов (без аргументов — показать)
+  aec [calibrate|reset|on|off]  эхоподавление: состояние; подстройка свипами; сброс после переделки корпуса
+  meteo              метеостанция: датчики, последний замер, калибровка, очередь
+  update-log         журнал обновлений с сервера (установка, откаты)
+  training [on|off]  режим обучения: звук на стенд сервера без срока, кодовое слово молчит
+  inject a.wav       подставить запись вместо микрофона (весь путь до ответа сервера)
+  snapshot  сохранить последние 10 с микрофона
+  volume [N|+N|-N]   громкость колонки в процентах: volume 40, volume +10; без числа - текущая
+  clips     список сохранённых записей
+  restart   перезапустить        stop / start
+  config    открыть конфиг /etc/jarvis/speaker.toml
+  doctor    проверить звук, SPI, сеть и связь с сервером
+  demo      показать все состояния светодиодов и тоны
+  bootanim  показать анимацию загрузки и передачу кольца службе (без перезагрузки)
+  tv [status|on|off|restart|logs|kodi-log]  телевизор (Kodi): работает, только когда подключён монитор
+  tv desktop [on|off]  экран — рабочему столу Linux или Kodi (по умолчанию Kodi)
+  version   версия
+HELP
+    ;;
+esac

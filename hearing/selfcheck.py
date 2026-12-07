@@ -99,7 +99,7 @@ def check_pipeline():
         if step.phrase is not None:
             confirmed = step
             break
-    _check(confirmed is not None, "громкий луч проходит проверку сдвигов")
+    _check(confirmed is not None, "громкий луч открывает фразу без повторного прогона модели")
     err = math.degrees(angle_diff(confirmed.azimuth, math.radians(20.0)))
     _check(err < 25.0, f"после слова азимут около 20° (ошибка {err:.1f}°)")
     moved = _wave(math.radians(35.0), 8192 + hop, rate)
