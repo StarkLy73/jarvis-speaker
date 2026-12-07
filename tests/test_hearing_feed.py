@@ -65,9 +65,13 @@ def test_weak_refine_does_not_open_listen():
     ear = feed.ColumnFeed()
     sent = []
     ear.send = sent.append
-    ear.observe(_Step("refine"))
+    step = _Step("refine")
+    step.scores = (0.22,)
+    ear.observe(step)
     ear.observe(_Step("refine"))
     assert [m["t"] for m in sent].count("fired") == 0
+    weak = [m for m in sent if m["t"] == "weak"]
+    assert len(weak) == 1 and weak[0]["score"] == 0.22
     ear.observe(_Step("confirm"))
     assert [m["t"] for m in sent].count("fired") == 1
 

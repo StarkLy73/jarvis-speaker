@@ -38,6 +38,15 @@ from .wake import LoudWake, WakeWord
 
 log = logging.getLogger("hearing")
 
+def crossed_scout(score: float, previous: float, scout: float) -> bool:
+    """Один кадр выше порога слабого слова уже повод уточнять.
+
+    Полное слово по-прежнему требует три кадра подряд. Здесь хватает касания:
+    один или два кадра выше обычного порога, либо оценка выше 0.1.
+    """
+    return float(score) >= float(scout) > float(previous)
+
+
 PAUSE_S = 8.0
 BEAM_HALF = math.radians(32.0)
 TRACK_GATE = math.radians(40.0)
@@ -130,6 +139,7 @@ class Hearing:
         self.ref_ring = ChanRing(1, self.capture_rate * 4)
         self.scout = parse_scout(scout)
         self._scout_score = 0.0
+        self._hint = 0.0
         self._refine_left = 0
         self._refine_since = 0.0
         self.bank = MicBank(self.channels, OUT_RATE)
@@ -568,6 +578,14 @@ class Hearing:
         mono = self._mono(self.delays, n)
         self._last_voiced = self.speech.voiced(_rms(mono))
         heard = self._feed_wake(mono)
+        hint = float(getattr(self.detector, "live", 0.0) or 0.0)
+        rose = self._echo and not heard and crossed_scout(hint, self._hint, self.scout)
+        self._hint = hint
+        if rose:
+            if hasattr(self.detector, "score"):
+                self.detector.score = hint
+            self._begin_refine(hint)
+            return Step("refine", self.azimuth, word=self.word, scores=(hint,))
         if not heard:
             if self.leds_on:
                 self.ring_hw.show_listen()
@@ -576,7 +594,7 @@ class Hearing:
         gate = float(self.detector.threshold(self.word) if self.word else self.detector.threshold())
         if self._echo and score < gate:
             self._begin_refine(score)
-            return Step("refine", self.azimuth, word=self.word)
+            return Step("refine", self.azimuth, word=self.word, scores=(score,))
         self._lock_on_word()
         return Step("confirm", self.azimuth, word=self.word)
 

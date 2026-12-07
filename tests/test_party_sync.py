@@ -62,3 +62,17 @@ def test_volume_bar_starts_at_two_greens_and_eases():
     full = ring.frame(now + 1.0)
     assert all(c != (0, 0, 0) for c in full)
     assert full[-1][0] > full[-1][1]            # последний — красный
+
+
+def test_weak_word_lights_six_white_leds():
+    ring = RingAnim(12)
+    ring.scout = 0.0
+    ring.set_state("scout", fade=0)
+    dim = ring.frame(ring._t0)
+    lit = [i for i, c in enumerate(dim) if c != (0, 0, 0)]
+    assert lit == [0, 2, 4, 6, 8, 10]
+    assert dim[0] == (2, 2, 2)                  # оценка 0 → 1% белого
+    ring.scout = 1.0
+    bright = ring.frame(ring._t0)
+    assert bright[0] == (38, 38, 38)            # оценка 1 → 15% белого
+    assert bright[1] == (0, 0, 0)

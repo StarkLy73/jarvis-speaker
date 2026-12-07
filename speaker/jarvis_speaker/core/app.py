@@ -68,6 +68,7 @@ class App:
         self._listen = {}
         self._shown = None                   # что сейчас показано на кольце и экране
         self._ring_state = None              # кадр кольца (может быть dance при состоянии ready)
+        self._scout_on = False               # слабое слово: кольцо белое, состояние колонки прежнее
         self.dance = False                   # светодиоды в такт музыке («сделай хорошо»)
         self._dance_avg = 0.0
         self._beats = []                     # (секунда песни, цвет) — вспышка, когда песня дойдёт
@@ -587,6 +588,12 @@ class App:
     def _apply_ring(self, shown=None):
         """Кольцо. В режиме dance при простое готовая колонка танцует, разговор — как обычно."""
         shown = self._shown if shown is None else shown
+        # Перепроверка слабого слова не меняет состояние. «Слушаю» и прочие
+        # фазы кольцо забирают себе, готовность — нет, иначе картинка гаснет.
+        if self._scout_on and shown == "ready":
+            return
+        if shown != "ready":
+            self._scout_on = False
         ring = "dance" if self.dance and shown == "ready" else (shown or "ready")
         if ring == self._ring_state:
             return

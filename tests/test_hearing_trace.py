@@ -14,7 +14,7 @@ if "fcntl" not in sys.modules:
     _fcntl.fcntl = lambda *args, **kwargs: None
     sys.modules["fcntl"] = _fcntl
 
-from hearing.pipeline import Hearing  # noqa: E402
+from hearing.pipeline import Hearing, crossed_scout  # noqa: E402
 from hearing.trace import Trace, erle_db  # noqa: E402
 
 
@@ -211,6 +211,13 @@ def test_failed_refine_does_not_look_like_a_direction():
     assert "azimuth" not in ev or ev["azimuth"] == 10.0
 
 
+def test_one_frame_above_scout_is_enough_to_refine():
+    assert crossed_scout(0.12, 0.04, 0.1)
+    assert crossed_scout(0.9, 0.0, 0.1)
+    assert not crossed_scout(0.12, 0.2, 0.1)
+    assert not crossed_scout(0.09, 0.0, 0.1)
+
+
 if __name__ == "__main__":
     test_erle_is_the_ratio_the_filter_already_has()
     test_trace_keeps_only_the_recent_window()
@@ -218,4 +225,5 @@ if __name__ == "__main__":
     test_after_the_word_the_trace_keeps_moving()
     test_refine_records_wait_and_both_azimuths()
     test_failed_refine_does_not_look_like_a_direction()
+    test_one_frame_above_scout_is_enough_to_refine()
     print("ok")

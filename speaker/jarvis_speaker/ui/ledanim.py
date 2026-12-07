@@ -23,6 +23,7 @@ DEFAULT_FADE = {
     "pending_approval": 0.55, "ready": 0.55, "off": 0.55,
     "wake": 0.4, "listen": 0.6, "think": 0.55, "speak": 0.55,
     "error": 0.4, "muted": 0.45, "training": 0.6, "dance": 0.45,
+    "scout": 0.25,
 }
 
 
@@ -66,6 +67,7 @@ class RingAnim:
         self.n = count
         self.idle = idle                  # "off" | "heartbeat"
         self.level = 0.0                  # громкость голоса или музыки 0..1 (необязательно)
+        self.scout = 0.0                  # оценка слабого слова 0..1, яркость «scout»
         self.level_fn = None              # () -> float, опрос перед кадром «dance»
         self._flash_at = 0.0
         self._flash_decay = 0.38
@@ -171,6 +173,19 @@ class RingAnim:
             d = self._dist(i, 0)
             k = math.exp(-((d - radius) ** 2) / 2.0) * fade
             px.append(scale(mix(WHITE, CYAN, t / 0.5), k))
+        return px
+
+    def _scout(self, t):
+        """Слабое слово поверх музыки: 6 из 12 белым, яркость 1…15% по оценке.
+
+        Чётные светодиоды, через один. Пока идёт перепроверка, картинка не дышит:
+        яркость и есть уверенность. Ноль — 1%, единица — 15%.
+        """
+        score = max(0.0, min(1.0, float(self.scout or 0.0)))
+        color = scale(WHITE, 0.01 + 0.14 * score)
+        px = self._blank()
+        for i in range(0, self.n, 2):
+            px[i] = color
         return px
 
     def _listen(self, t):

@@ -86,9 +86,18 @@ class ColumnFeed:
         # «Уточняю» — ещё не слово. Раньше этот кадр сразу включал колонке «слушаю»
         # и приглушал музыку, хотя детектор порог так и не перешёл.
         fresh = step.mode == "confirm" and self._prev != "confirm"
+        weak = step.mode == "refine" and self._prev != "refine"
         self._prev = step.mode
         if step.mode in ("confirm", "track", "refine"):
             self._busy = True
+        if weak:
+            score = float(step.scores[0]) if getattr(step, "scores", None) else 0.0
+            self.send({
+                "t": "weak",
+                "word": step.word or "",
+                "score": score,
+                "az": None if step.azimuth is None else float(step.azimuth),
+            })
         if fresh:
             self._cue = True
             self.send({

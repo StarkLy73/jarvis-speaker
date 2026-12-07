@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import jarvis_proto as proto
 
 from jarvis_speaker import update as upd
-from jarvis_speaker.core.dialog import RESTORE_S
+from jarvis_speaker.core.dialog import DUCK_S, RESTORE_S
 from jarvis_speaker.wake.deploy import DeployError
 
 if TYPE_CHECKING:
@@ -50,11 +50,15 @@ class Protocol:
                 elif app.volume._held:
                     app.volume.release()
                 app.tv.on_stream(m.get("id", ""), own)
-                if m.get("media") and not own and app.turn is None:
-                    # радио, своя музыка: колонка остаётся «готова» и слышит кодовое слово
+                if m.get("media") and not own:
+                    # Радио и своя музыка. Открытый диалог их не превращает в ответ:
+                    # иначе обрыв трека гасит «слушаю» сразу после слова.
                     app._media_id = m.get("id", "")
                     app._ensure_song_report()
-                    if app._media_ducked:
+                    if app.turn is not None:
+                        app._media_ducked = app._media_id
+                        app.out.fade_gain(0.0, DUCK_S, app._media_id)
+                    elif app._media_ducked:
                         # прошлый трек приглушали. Этот сервер снова прислал музыку:
                         # громкость поднимается к обычной за секунду.
                         app.out.fade_gain(1.0, RESTORE_S, app._media_id, start=0.0)
@@ -74,7 +78,9 @@ class Protocol:
                 if app.out.abort(sid_):
                     log.info("Звук остановлен по команде сервера (затухание %d мс)", app.out.fade_ms)
                     app.link.send_json("playback_done", id=sid_, aborted=True)
-                    if app.resolver.facts()["phase"] == "speak":
+                    # Обрыв музыки во время «слушаю» диалог не закрывает.
+                    # Закрывает только обрыв собственного ответа.
+                    if sid_ and sid_ == app._own_stream and app.resolver.facts()["phase"] == "speak":
                         app._end_turn()
             elif t == "tts_end":
                 app.tv.on_stream_end(m.get("id", ""))

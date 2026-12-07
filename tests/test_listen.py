@@ -197,6 +197,22 @@ def test_hearing_cue_ducks_music_and_plays_the_next_server_track():
     a._cancel_all_timers()
 
 
+def test_music_restart_during_listen_keeps_the_turn():
+    a, _, rings, _ = _app()
+    _media(a)
+    _fire(a)
+    tid = a.turn["id"]
+    assert a.resolver.state == "listen"
+    a._on_json({"t": "tts_end", "id": "m1", "abort": True})
+    a._on_json({"t": "tts_start", "id": "m2", "rate": 48000, "media": True})
+    assert a.turn is not None and a.turn["id"] == tid
+    assert a.resolver.state == "listen" and a._media_id == "m2"
+    a._on_json({"t": "tts_end", "id": "m2", "abort": True})
+    assert a.turn is not None and a.turn["id"] == tid
+    assert a.resolver.state == "listen" and rings[-1] == "listen"
+    a._cancel_all_timers()
+
+
 def test_server_strictness_reaches_detector():
     from test_wake import make_det
     a, *_ = _app()

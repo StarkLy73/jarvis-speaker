@@ -81,6 +81,7 @@ def listen_sector(n, azimuth, zero_deg=0.0, color=CYAN):
 class NullRing:
     """Заглушка, когда светодиоды отключены в конфиге."""
     level = 0.0
+    scout = 0.0
     level_fn = None
     bearing = None
     bearing_fn = None

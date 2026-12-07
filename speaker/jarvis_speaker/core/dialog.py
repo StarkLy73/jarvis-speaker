@@ -555,6 +555,35 @@ class Dialog:
     # ================= сообщения сервера =================
 
 
+    def show_weak(self, score: float) -> None:
+        """Слабое слово во время музыки. Кольцо показывает оценку, «слушаю» ещё нет.
+
+        Музыка не приглушается и тон не играет: слово пока только проверяется.
+        """
+        app = self.app
+        try:
+            score = max(0.0, min(1.0, float(score)))
+        except (TypeError, ValueError):
+            score = 0.0
+        with app._lock:
+            if app.turn is not None or app.resolver.state != "ready":
+                return
+            app._scout_on = True
+            app.ring.scout = score
+            app._ring_state = "scout"
+        app.ring.set_state("scout", fade=0.25)
+        log.info("Слабое слово, оценка %.2f: шесть белых", score)
+
+    def clear_scout(self) -> None:
+        """Перепроверка не подтвердила слово: белые гаснут, кольцо возвращается."""
+        app = self.app
+        with app._lock:
+            if not app._scout_on:
+                return
+            app._scout_on = False
+            app._ring_state = None
+        app._apply_ring()
+
     def cue_heard(self, word: str = "") -> None:
         """Детектор только что сработал. Кольцо и тон — сразу, фраза приедет следом."""
         app = self.app
