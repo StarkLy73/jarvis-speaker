@@ -468,6 +468,72 @@ def check_ref_fifo_keeps_tail():
         os.remove(path)
 
 
+def check_ref_fifo_pipe():
+    """Настоящая неблокирующая труба отдаёт каждый отсчёт, даже если ядро принимает кусками."""
+    import os
+    import tempfile
+    import threading
+    import time
+    from pathlib import Path
+
+    if not hasattr(os, "mkfifo") or not hasattr(os, "O_NONBLOCK"):
+        print("ок: труба fifo на этой системе не проверяется")
+        return
+    import sys
+    root = Path(__file__).resolve().parents[1] / "speaker"
+    sys.path.insert(0, str(root))
+    from jarvis_speaker.audio.from_hearing import RefFifo
+
+    folder = tempfile.mkdtemp()
+    path = os.path.join(folder, "ref.fifo")
+    os.mkfifo(path)
+    pcm = np.arange(12000, dtype="<i2").tobytes()
+    got = bytearray()
+    ready = threading.Event()
+
+    def read() -> None:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        ready.set()
+        deadline = time.monotonic() + 4.0
+        while len(got) < len(pcm) and time.monotonic() < deadline:
+            try:
+                chunk = os.read(fd, 128)
+            except BlockingIOError:
+                chunk = b""
+            if chunk:
+                got.extend(chunk)
+            else:
+                time.sleep(0.005)
+        os.close(fd)
+
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    if not ready.wait(2.0):
+        raise SystemExit("не сошлось: читатель трубы не открылся")
+    out = RefFifo(path)
+    out._open()
+    try:
+        import fcntl
+        fcntl.fcntl(out.fd, 1031, 4096)
+    except (ImportError, OSError):
+        pass
+    step = 700
+    for i in range(0, len(pcm), step):
+        out(None, 48000, 1, 2, pcm[i:i + step], 0.0)
+    deadline = time.monotonic() + 3.0
+    while out._unsent and time.monotonic() < deadline:
+        out._flush()
+        time.sleep(0.01)
+    thread.join(4.0)
+    try:
+        _check(not out._unsent, f"после записи в трубе не осталось хвоста ({len(out._unsent)} байт)")
+        _check(bytes(got) == pcm, f"труба отдала {len(got)} байт из {len(pcm)}")
+    finally:
+        out._close()
+        os.remove(path)
+        os.rmdir(folder)
+
+
 def main():
     """Прогоняет все проверки и печатает, что самопроверка пройдена."""
     check_direction()
@@ -479,6 +545,7 @@ def main():
     check_stall_keeps_room()
     check_ref_keeps_bytes()
     check_ref_fifo_keeps_tail()
+    check_ref_fifo_pipe()
     check_delay()
     check_paths()
     check_refine()
