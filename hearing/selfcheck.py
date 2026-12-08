@@ -275,12 +275,144 @@ def check_paths():
     ear.close()
 
 
+def _tail_db(mic: np.ndarray, out: np.ndarray) -> float:
+    tail = slice(-len(out) // 5, None)
+    before = float(np.mean(np.asarray(mic)[tail] ** 2)) + 1e-12
+    after = float(np.mean(np.asarray(out)[tail] ** 2)) + 1e-12
+    return 10 * math.log10(before / after)
+
+
+def check_aec_survives_gap():
+    """Пауза опоры не обнуляет уже выученное вычитание."""
+    rate = 16000
+    rng = np.random.default_rng(7)
+    n = rate * 3
+    ref = rng.normal(0, 0.1, n).astype(np.float32)
+    delay = 80
+    mic = np.zeros((n, 1), np.float32)
+    mic[delay:, 0] = 0.8 * ref[:-delay]
+    bank = MicBank(1, rate, 80)
+    hop = bank.n
+    learned = []
+    for i in range(0, rate * 2 - hop + 1, hop):
+        learned.append(bank.process(mic[i:i + hop], ref[i:i + hop], adapt=True))
+    y = np.concatenate(learned, axis=0)
+    db = _tail_db(mic[:len(y)], y)
+    _check(db > 8.0, f"до паузы эхо ослабло ({db:.1f} дБ)")
+    kept = bank.filters[0].Wf.copy()
+    bank.park()
+    _check(bank.filters[0]._warm > 0, "после обрыва хвост опоры набирается заново")
+    _check(np.allclose(bank.filters[0].Wf, kept), "обрыв опоры не стирает комнату")
+    out = []
+    start = rate * 2
+    for i in range(start, n - hop + 1, hop):
+        out.append(bank.process(mic[i:i + hop], ref[i:i + hop], adapt=True))
+    y2 = np.concatenate(out, axis=0)
+    db2 = _tail_db(mic[start:start + len(y2)], y2)
+    _check(db2 > 6.0, f"после паузы эхо снова держится ({db2:.1f} дБ)")
+
+
+def check_aec_recovers():
+    """Плохое вычитание не замирает навсегда и возвращает комнату без перезапуска музыки."""
+    rate = 16000
+    rng = np.random.default_rng(8)
+    delay = 64
+    seconds = 6
+    n = rate * seconds
+    ref = rng.normal(0, 0.08, n).astype(np.float32)
+    mic = np.zeros((n, 1), np.float32)
+    mic[delay:, 0] = 0.75 * ref[:-delay]
+    bank = MicBank(1, rate, 80)
+    hop = bank.n
+    pos = 0
+    while pos + hop <= rate * 2:
+        bank.process(mic[pos:pos + hop], ref[pos:pos + hop], adapt=True)
+        pos += hop
+    flt = bank.filters[0]
+    _check(flt._kept is not None, "рабочая комната запомнилась")
+    flt.W = np.conj(flt.W) * np.float32(0.35)
+    flt.Wf = flt.W.copy()
+    flt.Smic = 1.0
+    flt.Sout = 1.0
+    flt.double_talk = True
+    flt._dt_hold = 12
+    before = flt.updates
+    end = pos + hop * 40
+    while pos + hop <= end:
+        bank.process(mic[pos:pos + hop], ref[pos:pos + hop], adapt=True)
+        pos += hop
+    _check(flt.updates > before, "слабое вычитание не замораживает шаг")
+    _check(not flt.double_talk, "ложная речь поверх эха отпускает фильтр")
+
+    bank2 = MicBank(1, rate, 80)
+    pos = 0
+    while pos + hop <= rate * 2:
+        bank2.process(mic[pos:pos + hop], ref[pos:pos + hop], adapt=True)
+        pos += hop
+    flt2 = bank2.filters[0]
+    _check(flt2._kept is not None, "вторая комната тоже запомнилась")
+    good2 = flt2._kept.copy()
+    flt2.W[:] = 0
+    flt2.Wf[:] = 0
+    flt2.scale = 0.0
+    flt2.Sout = flt2.Smic
+    flt2._lost = 0
+    loud_run = 0
+    while pos + hop <= n:
+        piece = ref[pos:pos + hop]
+        if loud_run >= 15:
+            piece = piece * np.float32(0.04)
+            loud_run += 1
+            if loud_run >= 23:
+                loud_run = 0
+        else:
+            loud_run += 1
+        bank2.process(mic[pos:pos + hop], piece, adapt=False)
+        pos += hop
+    _check(np.allclose(flt2.Wf, good2), "после провалов громкости комната вернулась")
+
+
+def check_stall_keeps_room():
+    """Отставшие кадры выбрасываются, задержка и веса комнаты остаются."""
+    import queue
+
+    from .ref import SpeakerRef
+    from .run import release_stall
+
+    ear = Hearing(loud=True, leds=False)
+    frame = np.zeros((960, 4), np.float32)
+    ref = np.full(960, 0.05, np.float32)
+    ear.push(frame, ref)
+    _check(ear._echo, "музыка включает эхо")
+    ear.bank.filters[0].W[:] = 0.2
+    ear.align.lag = 320
+    ear.align.delay = 300
+    ear.align.ready = True
+    ear._good_lag = 320
+    ear._erle_hold = 11.0
+    frames = queue.Queue()
+    frames.put(b"a")
+    frames.put(b"b")
+    speaker = SpeakerRef("")
+    stale = release_stall(frames, speaker, ear)
+    _check(stale == 2, "оба отставших кадра выброшены")
+    _check(frames.empty(), "очередь микрофона пустая")
+    _check(ear.align.lag == 320, "задержка динамика на месте")
+    _check(ear._good_lag == 320 and ear._erle_hold == 11.0, "память хорошей задержки на месте")
+    _check(abs(float(ear.bank.filters[0].W[0, 0].real) - 0.2) < 1e-6, "веса комнаты на месте")
+    _check(ear._adapt_skip > 0, "после разъезда шаг фильтра немного ждёт")
+    ear.close()
+
+
 def main():
     """Прогоняет все проверки и печатает, что самопроверка пройдена."""
     check_direction()
     check_confirm()
     check_leds()
     check_aec()
+    check_aec_survives_gap()
+    check_aec_recovers()
+    check_stall_keeps_room()
     check_delay()
     check_paths()
     check_refine()

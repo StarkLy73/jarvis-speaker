@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
 from dataclasses import dataclass
 
@@ -175,6 +176,13 @@ class Hearing:
         self._hit_at = 0.0
         self._beam_deg = None
         self._drop_asked = False
+        self._refine_gen = 0
+        self._refine_holder = None
+        self._refine_worker = None
+        self._det_lock = threading.Lock()
+        self._adapt_skip = 0
+        self._erle_bad = 0
+        self._erle_live = None
         if self.leds_on:
             self.ring_hw.show_listen()
 
@@ -184,6 +192,7 @@ class Hearing:
 
     def release(self):
         """Конец разговора: широкий обзор, кольцо снова просто слушает."""
+        self._refine_gen += 1
         self.mode = "listen"
         self.azimuth = None
         self.ema = None
@@ -195,7 +204,8 @@ class Hearing:
         self.norm.gain_db = 0.0
         self._listen_prev = None
         try:
-            self.detector.reset()
+            with self._det_lock:
+                self.detector.reset()
         except Exception:
             log.exception("сброс детектора")
         self._traced_step = 0
@@ -313,7 +323,13 @@ class Hearing:
         self.wake_boost.gain_db = 0.0
         self._echo_n = 0
         self._erle_hold = 0.0
+        self._erle_live = None
+        self._erle_bad = 0
+        self._adapt_skip = 0
         self._good_lag = None
+        self._refine_gen += 1
+        self._refine_worker = None
+        self._refine_holder = None
         self._probe_down.reset()
         self.raw_ring.n = 0
         self.raw_ring.i = 0
@@ -329,7 +345,8 @@ class Hearing:
             self.ring.n = 0
             self.ring.i = 0
         try:
-            self.detector.reset()
+            with self._det_lock:
+                self.detector.reset()
         except Exception:
             log.exception("сброс детектора")
         self._traced_step = 0
@@ -357,10 +374,9 @@ class Hearing:
         low_ref = self._down_ref.feed(ref_a)
         n = min(len(low), len(low_ref))
         if n == 0:
-            if self.mode == "refine":
-                self._refine_left -= len(x)
-                if self._refine_left <= 0:
-                    return self._finish_refine()
+            step = self._refine_step(len(x))
+            if step is not None:
+                return step
             return Step(self.mode, self.azimuth, word=self.word)
         low = low[-n:]
         low_ref = low_ref[-n:]
@@ -369,7 +385,15 @@ class Hearing:
         # Пока вычитание держится, задержку не ищем: ложный пик на музыке
         # сдвигал опору, фильтр вычитал не тот звук и кривая падала в ноль.
         # Голос поверх уже снятого эха тоже не двигает задержку.
-        held = self._erle_hold > 3.0
+        if self._adapt_skip > 0:
+            self._erle_bad = 0
+        elif self._erle_live is not None and self._erle_live < 2.0:
+            self._erle_bad += 1
+        else:
+            self._erle_bad = 0
+        # Хорошая задержка не прыгает от короткой просадки. За эту секунду
+        # фильтр успевает вернуть запомненную комнату, и кривая не остаётся у нуля.
+        held = self._erle_hold > 3.0 or (self._good_lag is not None and self._erle_bad < 50)
         if not held and self.align.ready:
             for flt in self.bank.filters:
                 if flt.double_talk and flt.Smic > 4.0 * flt.Sout:
@@ -390,12 +414,17 @@ class Hearing:
             )
         # Пока задержка не найдена, фильтр вычитал бы не тот кусок.
         # Двойной разговор останавливает шаг сам. Тишина опоры шаг тоже останавливает.
+        adapt = self._adapt_skip <= 0
+        if self._adapt_skip > 0:
+            self._adapt_skip = max(0, self._adapt_skip - n)
         if self.align.ready:
-            clean = self.bank.process(low_d, aligned, adapt=True)
+            clean = self.bank.process(low_d, aligned, adapt=adapt)
         else:
             clean = low
         talk = any(flt.double_talk for flt in self.bank.filters)
         db = erle_db(self.bank) if self.align.ready else None
+        if db is not None:
+            self._erle_live = db
         if db is not None and not talk:
             if self._erle_hold <= 0.0:
                 self._erle_hold = db
@@ -439,11 +468,9 @@ class Hearing:
         saved = self.ring
         self.ring = self.echo_ring
         try:
-            if self.mode == "refine":
-                self._refine_left -= len(x)
-                if self._refine_left > 0:
-                    return Step("refine", self.azimuth, word=self.word)
-                return self._finish_refine()
+            step = self._refine_step(len(x))
+            if step is not None:
+                return step
             if self.mode == "listen":
                 return self._listen(clean, aligned, low)
             if self.mode == "confirm":
@@ -603,6 +630,45 @@ class Hearing:
         self._lock_on_word()
         return Step("confirm", self.azimuth, word=self.word)
 
+    def resync_after_gap(self) -> None:
+        """Расчёт не успел за звуком, опора обогнала микрофон.
+
+        Комнату и найденную задержку не забываем. Сбрасывается только спектр
+        опоры внутри фильтра: старый кусок к новому звуку не клеится, и вычитание
+        не уезжает в ноль. Пока хвост снова наберётся, шаг фильтра стоит.
+        """
+        if not self._echo:
+            return
+        self.bank.park()
+        self.align.resume()
+        self._adapt_skip = int(0.20 * OUT_RATE)
+        self._erle_bad = 0
+
+    def _refine_step(self, samples: int):
+        """Кадр уточнения. None — сейчас не уточняем."""
+        if self.mode != "refine":
+            return None
+        done = self._take_refine()
+        if done is not None:
+            return done
+        if self._refine_worker is not None:
+            return Step("refine", self.azimuth, word=self.word)
+        self._refine_left -= int(samples)
+        if self._refine_left > 0:
+            return Step("refine", self.azimuth, word=self.word)
+        return self._finish_refine()
+
+    def _take_refine(self):
+        holder = self._refine_holder
+        if holder is None or "got" not in holder:
+            return None
+        score, deg, pcm, compute_s, gen = holder["got"]
+        self._refine_holder = None
+        self._refine_worker = None
+        if gen != self._refine_gen or self.mode != "refine":
+            return None
+        return self._apply_refine(score, deg, pcm, compute_s)
+
     def _begin_refine(self, score: float) -> None:
         self.mode = "refine"
         self._scout_score = float(score)
@@ -616,23 +682,42 @@ class Hearing:
         )
 
     def _finish_refine(self) -> Step:
+        """Снимает секунду и считает её рядом со звуком, не останавливая эхо.
+
+        Раньше расчёт шёл в потоке микрофона. Опора за это время уезжала вперёд,
+        после решения фильтр вычитал не ту музыку, и подавление падало в ноль.
+        """
         block = self.raw_ring.latest(LEARN + WINDOW)
         ref = self.ref_ring.latest(LEARN + WINDOW)
-        ref_m = ref[:, 0] if len(ref) else np.zeros(0, np.float32)
+        ref_m = ref[:, 0].copy() if len(ref) else np.zeros(0, np.float32)
         if len(block) > WINDOW:
-            noise, clip, ref_clip = block[:-WINDOW], block[-WINDOW:], ref_m[-WINDOW:]
+            noise = block[:-WINDOW].copy()
+            clip = block[-WINDOW:].copy()
+            ref_clip = ref_m[-WINDOW:].copy()
         else:
-            noise, clip, ref_clip = None, block, ref_m
+            noise, clip, ref_clip = None, block.copy(), ref_m.copy()
+        gen = self._refine_gen
+        score_fn = self._score_clip
+        echo_deg = self._echo_deg
+        holder = {}
+        self._refine_holder = holder
+
+        def work():
+            t_calc = time.monotonic()
+            try:
+                got = refine_second(clip, ref_clip, noise, score_fn, echo_deg)
+            except Exception:
+                log.exception("уточнение")
+                got = (0.0, 0, None)
+            holder["got"] = (got[0], got[1], got[2], time.monotonic() - t_calc, gen)
+
+        worker = threading.Thread(target=work, name="refine", daemon=True)
+        self._refine_worker = worker
+        worker.start()
+        return Step("refine", self.azimuth, word=self.word)
+
+    def _apply_refine(self, score, deg, pcm, compute_s: float) -> Step:
         coarse = self._az_deg()
-        t_calc = time.monotonic()
-        try:
-            score, deg, pcm = refine_second(
-                clip, ref_clip, noise, self._score_clip, self._echo_deg,
-            )
-        except Exception:
-            log.exception("уточнение")
-            score, deg, pcm = 0.0, 0, None
-        compute_s = time.monotonic() - t_calc
         accepted = pcm is not None and score > self._scout_score
         ev = self._note_decision(
             "refined" if accepted else "miss",
@@ -669,11 +754,14 @@ class Hearing:
 
     def _abort_refine(self) -> None:
         self._refine_left = 0
+        self._refine_worker = None
+        self._refine_holder = None
         self.release()
 
     def _score_clip(self, pcm) -> float:
         fn = getattr(self.detector, "peak_score", None) or self.detector.score_pcm
-        return float(fn(pcm))
+        with self._det_lock:
+            return float(fn(pcm))
 
     def _feed_wake(self, mono: np.ndarray) -> bool:
         # При музыке детектор получает остаток после эха, поднятый к обычному
@@ -708,7 +796,8 @@ class Hearing:
         if len(out) == 0:
             return False
         try:
-            fired = bool(self.detector.feed(pcm16(out), floor=floor))
+            with self._det_lock:
+                fired = bool(self.detector.feed(pcm16(out), floor=floor))
         except Exception:
             log.exception("детектор")
             return False

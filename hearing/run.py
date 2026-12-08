@@ -44,6 +44,21 @@ def _ref_path() -> str:
 RATE = 48000
 CHANNELS = 4
 CHUNK = 960                 # 20 мс
+STALL_S = 0.25              # дольше — микрофон и опора уже разъехались
+
+
+def release_stall(frames: queue.Queue, speaker, hearing) -> int:
+    """Кадры, снятые пока расчёт не успевал за звуком.
+
+    Их нельзя отдать фильтру следом: опора за это время ушла вперёд,
+    вычитание смотрит не в ту музыку и подавление падает в ноль.
+    Комнату фильтр не забывает.
+    """
+    stale = discard_pending(frames)
+    speaker.skipped = 0
+    speaker.drop_pending()
+    hearing.resync_after_gap()
+    return stale
 
 
 def _capture(device: str):
@@ -262,7 +277,10 @@ def main(argv=None):
                 continue
             samples, peak = samples_from_s32(raw, CHANNELS)
             pga.observe(peak)
-            step = hearing.push(samples, speaker.take(len(samples)))
+            t_push = time.monotonic()
+            ref = speaker.take(len(samples))
+            step = hearing.push(samples, ref)
+            stalled = (time.monotonic() - t_push) >= STALL_S or speaker.skipped > 0
             probe.push("mic", hearing.ear_mic)
             probe.push("heard", hearing.ear_heard)
             probe.push("live", hearing.ear_live)
@@ -282,20 +300,27 @@ def main(argv=None):
                 wav.writeframes(step.phrase.tobytes())
             if step.live is not None and wav is not None:
                 wav.writeframes(np.asarray(step.live, np.int16).tobytes())
-            if step.phrase is not None:
-                az = step.azimuth
-                deg = "" if az is None else f", {math.degrees(az) % 360:.0f}°"
-                log.info("Фраза «%s» на сервер%s, %d отсчётов", step.word, deg, len(step.phrase))
-                # Расчёт уточнения блокирует этот цикл на секунды. Очередь за это
-                # время наполняется. Её нельзя слать следом за фразой: сервер примет
-                # запас за уже прошедшее ожидание речи. Дальше — только новый звук,
-                # с того же момента, когда колонка включает «слушаю».
+            if stalled:
+                skipped = speaker.skipped
+                stale = release_stall(mic.frames, speaker, hearing)
+                if stale or skipped:
+                    log.info(
+                        "Расчёт не успевал за звуком: выбрасываю %d мс микрофона и опору, комнату фильтра оставляю",
+                        stale * CHUNK * 1000 // RATE,
+                    )
+            elif step.phrase is not None:
+                # Очередь за время решения нельзя слать следом за фразой: сервер примет
+                # запас за уже прошедшее ожидание речи. Дальше — только новый звук.
                 stale = discard_pending(mic.frames)
                 if stale:
                     log.info(
                         "Пока слово уточнялось, микрофон копил %d мс. Этот звук серверу не уходит",
                         stale * CHUNK * 1000 // RATE,
                     )
+            if step.phrase is not None:
+                az = step.azimuth
+                deg = "" if az is None else f", {math.degrees(az) % 360:.0f}°"
+                log.info("Фраза «%s» на сервер%s, %d отсчётов", step.word, deg, len(step.phrase))
     except KeyboardInterrupt:
         log.info("Стоп")
     finally:

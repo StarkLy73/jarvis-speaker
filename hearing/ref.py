@@ -22,6 +22,7 @@ class SpeakerRef:
         self.buf = bytearray()
         self.until = 0.0
         self.dead = not path
+        self.skipped = 0
 
     def take(self, n: int) -> np.ndarray | None:
         """n отсчётов 48 кГц либо None, если колонка молчит."""
@@ -34,14 +35,28 @@ class SpeakerRef:
         raw = bytes(self.buf[:need])
         del self.buf[:need]
         pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) * np.float32(1.0 / 32768.0)
-        # Выше 2 с — часы разъехались. Короче не трогать: выброшенный кусок
-        # сдвигает опору, и фильтр вычитает не ту музыку, которую слышит микрофон.
+        # Выше 2 с — часы разъехались. Лишнее запоминаем в skipped:
+        # цикл выкинет и микрофон, и эту опору, комнату фильтра не трогая.
         if len(self.buf) > need * 100:
-            del self.buf[: len(self.buf) - need * 50]
+            keep = need * 50
+            drop = len(self.buf) - keep
+            drop -= drop % 2
+            if drop > 0:
+                del self.buf[:drop]
+                self.skipped += drop // 2
         if float(np.dot(pcm, pcm)) > n * 1e-7:
             self.until = time.monotonic() + HOLD_S
             return pcm
         return self._hold(n)
+
+    def drop_pending(self) -> int:
+        """Выбрасывает уже прочитанную опору. Следующий кадр — текущий звук динамика."""
+        if self.dead:
+            return 0
+        self._fill()
+        n = len(self.buf) // 2
+        del self.buf[:]
+        return n
 
     def close(self) -> None:
         """Закрывает файл опоры, если он был открыт."""

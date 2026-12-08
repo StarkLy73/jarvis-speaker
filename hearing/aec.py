@@ -55,15 +55,21 @@ class EchoFilter:
         self._kept_scale = 1.0
         self._lost = 0
         self.recovered = False
+        self._warm = 0
 
     def park(self) -> None:
-        """Опора замолчала: спектры сбросить, импульс комнаты оставить."""
+        """Опора замолчала или оборвалась: спектры сбросить, импульс комнаты оставить.
+
+        Пока хвост опоры набирается заново, долю вычитания не трогаем.
+        Иначе первые пустые кадры роняют её в ноль, и кривая на странице падает.
+        """
         self.X[:] = 0
         self.xprev[:] = 0
         self._better = 0
         self.double_talk = False
         self._dt_hold = 0
         self._dt_arm = 0
+        self._warm = self.K
 
     def process(self, d: np.ndarray, x: np.ndarray, adapt: bool = True):
         """Блок микрофона и опоры → (остаток, оценка эха, была ли опора)."""
@@ -91,6 +97,11 @@ class EchoFilter:
             self.ref_seen += n / rate
         yf = np.fft.irfft(np.einsum("kb,kb->b", self.Wf, self.X))[n:].astype(np.float32)
         yb = np.fft.irfft(np.einsum("kb,kb->b", self.W, self.X))[n:].astype(np.float32)
+        if self._warm:
+            self._warm -= 1
+            heard = d if self.scale <= 1e-4 else d - np.float32(self.scale) * yf
+            self.recovered = self._guard(bool(loud))
+            return heard, yf, True
         ef = d - yf
         eb = d - yb
         a = 0.2
@@ -175,13 +186,17 @@ class EchoFilter:
             self._kept_scale = float(max(self.scale, 0.35))
             self._lost = 0
             return False
-        if self._kept is None or not loud or self.quiet_ref:
-            self._lost = 0
+        if self._kept is None:
+            return False
+        if not loud or self.quiet_ref:
+            # Короткий провал громкости не обнуляет набор. Иначе песня с перепадами
+            # никогда не копится в секунду, запомненная комната не возвращается,
+            # и подавление так и лежит у нуля, пока музыку не перезапустят.
             return False
         if ratio < 10 ** (1.0 / 10.0):
             self._lost += 1
         else:
-            self._lost = 0
+            self._lost = max(0, self._lost - 2)
         if self._lost < 40:
             return False
         self.W = self._kept.copy()
@@ -244,8 +259,11 @@ class EchoFilter:
         ye = float(np.dot(y, y))
         hold = False
         # Пока рабочий фильтр ещё не держит эхо, «двойной разговор» — это просто
-        # слабая оценка. Заморозка в этот момент оставляет подавление на нуле.
-        if self.adapted and ye > 0.02 * de and de > 4.0 * ye and ye > 1e-10:
+        # слабая оценка. То же самое, если вычитание уже разъехалось:
+        # заморозка в этот момент больше не пускает шаг, и кривая остаётся у нуля,
+        # пока колонку не заставить замолчать и заговорить снова.
+        cancelling = self.Smic > self.Sout * (10 ** (3.0 / 10.0))
+        if self.adapted and cancelling and ye > 0.02 * de and de > 4.0 * ye and ye > 1e-10:
             corr = float(np.dot(d, y)) / math.sqrt(de * ye)
             hold = corr < 0.35
         if hold:
@@ -310,6 +328,7 @@ class MicBank:
             flt._kept_scale = 1.0
             flt._lost = 0
             flt.recovered = False
+            flt._warm = 0
 
     def drop_room(self) -> None:
         """Новая задержка: запомненную комнату не возвращать поверх другого сдвига."""
