@@ -394,6 +394,11 @@ class TalkerSeek:
         self._miss = 0
         self._above = 0
 
+    def loosen(self) -> None:
+        """Кадр не человек. Захват снимается, запомненные азимуты остаются."""
+        self._to_idle()
+        self.holding = False
+
     def step(self, angles: np.ndarray, energy: np.ndarray, n: int, rate: int,
              ref_energy: float | None = None):
         """Азимут луча или None, если кадр всенаправленный.

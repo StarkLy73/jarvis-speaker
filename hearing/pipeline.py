@@ -44,6 +44,7 @@ from .geom import angle_diff, arrival_delays, beam_angles, positions
 from .leds import DebugRing
 from .refine import AFTER, LEARN, WINDOW, PostFilter, parse_scout, refine_second
 from .trace import Trace, erle_db
+from .vad import SpeechFinder
 from .wake import LoudWake, WakeWord
 
 log = logging.getLogger("hearing")
@@ -77,34 +78,6 @@ class Step:
     scores: tuple = ()
     rejected: bool = False
     word: str = ""
-
-
-class _Speech:
-    """Тишина сектор не двигает. Порог — над своим недавним полом, как на плате."""
-
-    def __init__(self):
-        self.noise = None
-
-    def voiced(self, rms: float) -> bool:
-        """Подтягивает пол шума и отвечает, выше ли кадр этого пола."""
-        rms = float(rms)
-        if self.noise is None:
-            self.noise = max(rms, 1e-8)
-            return False
-        if rms < self.noise * 2.5:
-            self.noise = 0.7 * self.noise + 0.3 * rms
-        return rms > self.noise * 4.0 and rms > 1e-4
-
-    def reset(self):
-        """Забывает пол шума."""
-        self.noise = None
-
-
-def _rms(x: np.ndarray) -> float:
-    x = np.asarray(x, np.float64).reshape(-1)
-    if not len(x):
-        return 0.0
-    return math.sqrt(float(np.dot(x, x)) / len(x))
 
 
 class Hearing:
@@ -142,7 +115,11 @@ class Hearing:
         self._track_fill = 0
         self._last_voice = 0.0
         self._wake_until = 0.0
-        self.speech = _Speech()
+        self.speech = SpeechFinder()
+        self._clean_used = False
+        self._clean = np.zeros(0, np.float32)
+        self._clean_raw = np.zeros(0, np.float32)
+        self._clean_ref = None
         self.word = ""
         self._echo = False
         self._last_voiced = False
@@ -477,13 +454,16 @@ class Hearing:
                 wake = "—" if self._wake_db is None else f"{self._wake_db:.1f} дБ"
                 log.info(
                     "Эхо: задержка %d мс, фильтр %.1f дБ, детектор тише опоры на %s%s, "
-                    "луч %s, динамик %s, похожесть %.2f, детектору +%.0f дБ",
+                    "луч %s, динамик %s, похожесть %.2f, детектору +%.0f дБ, "
+                    "речь %.2f, опора %.2f%s",
                     int(self.align.lag * 1000 / OUT_RATE),
                     mic_db - out_db,
                     wake,
                     ", двойной разговор" if talk else "",
                     where, driver, self._beam_c,
                     self.wake_boost.gain_db,
+                    self.speech.p_mic, self.speech.p_ref,
+                    ", свой голос" if self.speech.own else "",
                 )
             else:
                 log.info("Эхо: ещё ищу задержку динамика")
@@ -583,9 +563,15 @@ class Hearing:
             self.azimuth = float(az)
             err = np.arctan2(np.sin(self.angles - self.azimuth), np.cos(self.angles - self.azimuth))
             self.beam = int(np.argmin(np.abs(err)))
-        self._mark_aim()
         mono = self._mono(self.delays, n)
-        self._last_voiced = self.speech.voiced(_rms(mono))
+        self._clean_used = False
+        self._last_voiced = self._hear_speech(mono)
+        if not self._last_voiced:
+            self.seek.loosen()
+            self.delays = np.zeros(self.channels, np.float64)
+            self.azimuth = None
+            self.beam = 0
+        self._mark_aim()
         heard = self._feed_wake(mono)
         hint = float(getattr(self.detector, "live", 0.0) or 0.0)
         rose = self._echo and not heard and crossed_scout(hint, self._hint, self.scout)
@@ -741,19 +727,36 @@ class Hearing:
         with self._det_lock:
             return float(fn(pcm))
 
+    def _echo_clean(self, mono: np.ndarray):
+        """Один проход постфильтра на кадр. Повтор в этом же кадре его не двигает.
+
+        Возвращает (луч после фильтра, луч до фильтра, опора).
+        """
+        if self._clean_used:
+            return self._clean, self._clean_raw, self._clean_ref
+        raw = np.asarray(mono, np.float32).reshape(-1)
+        ref = None if self._wake_ref is None else np.asarray(self._wake_ref, np.float32).reshape(-1)
+        if ref is not None and len(raw):
+            if len(ref) >= len(raw):
+                ref = ref[-len(raw):]
+            else:
+                ref = np.pad(ref, (len(raw) - len(ref), 0))
+            clean = self.post.feed(raw, ref)
+            self._wake_against_ref(clean, ref)
+        else:
+            clean = raw
+            ref = None
+        self._clean = np.asarray(clean, np.float32).reshape(-1)
+        self._clean_raw = raw
+        self._clean_ref = ref
+        self._clean_used = True
+        return self._clean, self._clean_raw, self._clean_ref
+
     def _feed_wake(self, mono: np.ndarray) -> bool:
         # При музыке детектор получает остаток после эха, поднятый к обычному
         # уровню слова. Общий нормализатор здесь режет и голос, и остаток вместе.
         if self._echo:
-            heard_m = np.asarray(mono, np.float32).reshape(-1)
-            ref = self._wake_ref
-            if ref is not None and len(heard_m):
-                if len(ref) >= len(heard_m):
-                    ref = ref[-len(heard_m):]
-                else:
-                    ref = np.pad(ref, (len(heard_m) - len(ref), 0))
-                heard_m = self.post.feed(heard_m, ref)
-                self._wake_against_ref(heard_m, ref)
+            heard_m, _, _ = self._echo_clean(mono)
             # Страница слышит тот же подъём, что и детектор. Считается один раз:
             # второй проход сдвинул бы усиление.
             raised = self.wake_boost.apply(heard_m) if len(heard_m) else heard_m
@@ -822,6 +825,7 @@ class Hearing:
 
     def _watch_score(self, x: np.ndarray) -> None:
         """В хвосте проверки модель считается дальше, новое слово здесь не открывается."""
+        self._clean_used = False
         self._feed_wake(self._mono(self.delays, len(x)))
 
     def _again(self, x: np.ndarray) -> bool:
@@ -874,6 +878,7 @@ class Hearing:
 
     def _track(self, x: np.ndarray) -> Step:
         mono = self._mono(self.delays, len(x))
+        self._clean_used = False
         # В тишине кадр один раз уходит в 16 кГц и этот же кусок слышит детектор.
         # Второй проход тем же прореживателем брал хвост кадра за его начало,
         # и речь после кодового слова щёлкала каждые 20 мс.
@@ -886,7 +891,7 @@ class Hearing:
         if opened:
             self._mark_aim()
             return Step("confirm", self.azimuth, word=self.word)
-        voiced = self.speech.voiced(_rms(mono))
+        voiced = self._hear_speech(mono)
         self._last_voiced = voiced
         self._mark_aim()
         now = time.monotonic()
@@ -962,13 +967,27 @@ class Hearing:
         self.release()
         return Step("listen", rejected=False)
 
+    def _hear_speech(self, mono: np.ndarray) -> bool:
+        """Человек на луче. Свой голос из опоры речью не считается.
+
+        Пока колонка играет, Silero слышит луч после постфильтра.
+        Похожесть на опору считается по лучу до него.
+        """
+        if not self._echo:
+            return self.speech.feed(mono, None, self.proc_rate, False)
+        clean, raw, ref = self._echo_clean(mono)
+        return self.speech.feed(clean, ref, OUT_RATE, self._toward_speaker(), raw=raw)
+
+    def _toward_speaker(self) -> bool:
+        """Луч смотрит туда же, откуда приходит звук динамика."""
+        if not self._echo or self.azimuth is None or self._echo_deg is None:
+            return False
+        gap = angle_diff(self.azimuth, math.radians(float(self._echo_deg)))
+        return abs(math.degrees(gap)) <= 30.0
+
     def _mark_aim(self) -> None:
-        """Пишет текущий азимут на шкалу страницы. Речь — захват ищущего луча."""
-        if self.mode == "listen":
-            speech = bool(self.seek.holding)
-        else:
-            speech = bool(self._last_voiced)
-        self.trace.note_beam(self._az_deg(), speech)
+        """Пишет текущий азимут на шкалу страницы. Речь — Silero, не громкость."""
+        self.trace.note_beam(self._az_deg(), bool(self._last_voiced))
 
     def _az_deg(self):
         if self.azimuth is None:
@@ -1081,7 +1100,7 @@ class Hearing:
             "scout": round(float(self.scout), 3),
             "threshold": round(thr, 3),
             "azimuth": None if az is None else round(az, 1),
-            "speech": bool(self.seek.holding) if self.mode == "listen" else bool(self._last_voiced),
+            "speech": bool(self._last_voiced),
             "aims": [round(math.degrees(a) % 360.0, 1) for a in self.seek.memory],
             "beam_count": int(len(self.angles)),
             "beam_step": 5,

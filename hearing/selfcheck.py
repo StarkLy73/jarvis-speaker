@@ -15,6 +15,7 @@ from .dsp import fractional_shift
 from .geom import angle_diff, arrival_delays, beam_angles, positions
 from .leds import GREEN, listen_pixels, track_pixels, wake_pixels
 from .pipeline import Hearing
+from .vad import SpeechFinder, decide
 from .wake import LoudWake
 
 
@@ -22,6 +23,48 @@ def _check(cond, text):
     if not cond:
         raise SystemExit("не сошлось: " + text)
     print("ок:", text)
+
+
+def _resonator(n: int, rate: int, f0: float, formant: float, bw: float) -> np.ndarray:
+    """Одна форманта, возбуждённая импульсами основной частоты."""
+    r = math.exp(-math.pi * float(bw) / float(rate))
+    a1 = -2.0 * r * math.cos(2.0 * math.pi * float(formant) / float(rate))
+    a2 = r * r
+    step = max(1, int(round(float(rate) / float(f0))))
+    y = np.empty(n, np.float64)
+    y1 = 0.0
+    y2 = 0.0
+    for i in range(n):
+        x = 1.0 if i % step == 0 else 0.0
+        cur = x - a1 * y1 - a2 * y2
+        y2 = y1
+        y1 = cur
+        y[i] = cur
+    return y
+
+
+def _glottal(n: int, rate: int, f0: float, formant: float, amp: float = 0.2) -> np.ndarray:
+    """Три форманты. Silero принимает это как речь, ровный шум — нет."""
+    y = _resonator(n, rate, f0, formant, 80.0)
+    y = y + 0.55 * _resonator(n, rate, f0, formant * 1.7, 110.0)
+    y = y + 0.25 * _resonator(n, rate, f0, min(formant * 2.4, rate * 0.45), 140.0)
+    t = np.arange(n, dtype=np.float64) / float(rate)
+    wobble = 3.0 + float(f0) / 70.0
+    y = y * (0.65 + 0.35 * np.sin(2.0 * math.pi * wobble * t))
+    peak = float(np.max(np.abs(y))) or 1.0
+    return (y / peak * amp).astype(np.float32)
+
+
+def _say(azimuth: float, n: int, rate: int = 48000, f0: float = 130.0,
+         formant: float = 1200.0, amp: float = 0.2) -> np.ndarray:
+    """Голос с направления. Задержки те же, что у плоской волны."""
+    pos = positions(4)
+    delays = arrival_delays(pos, azimuth, rate)
+    src = _glottal(n, rate, f0, formant, amp)
+    x = np.zeros((n, 4), np.float32)
+    for c in range(4):
+        x[:, c] = fractional_shift(src, float(delays[c]))
+    return x
 
 
 def _wave(azimuth: float, n: int, rate: int = 48000, amp: float = 0.25, seed: int = 0):
@@ -175,6 +218,103 @@ def check_seek():
     _check(got is None and not seek.holding, "голос замолчал, при музыке снова круг")
 
 
+def check_vad():
+    """Silero слышит голос. Копия опоры — свой голос, чужой поверх опоры — человек."""
+    user, own = decide(0.9, 0.0, 0.0, 0.0, False)
+    _check(user and not own, "тихая комната: речь луча — человек")
+    user, own = decide(0.2, 0.0, 0.0, 0.0, False)
+    _check(not user and not own, "тихая комната: тихий кадр — не речь")
+    user, own = decide(0.95, 0.9, 0.8, 0.8, True)
+    _check(not user and own, "голос колонки и похожий луч — свой")
+    user, own = decide(0.9, 0.9, 0.05, 0.1, True)
+    _check(user and not own, "поверх своего голоса непохожий луч — человек")
+    user, own = decide(0.9, 0.9, 0.10, 0.1, True, toward_speaker=True)
+    _check(not user and own, "перед динамиком похожесть 0.10 всё ещё свой голос")
+    user, own = decide(0.85, 0.9, 0.02, 0.1, True, toward_speaker=True)
+    _check(user and not own, "перед динамиком чужой голос без похожести принимается")
+    user, own = decide(0.8, 0.05, 0.7, 0.2, True)
+    _check(not user and not own, "громкий остаток опоры без речи в ней — не человек")
+
+    ear = SpeechFinder()
+    _check(ear._ready, "модель Silero открылась")
+    rate = 16000
+    n = rate
+    hop = 512
+    mine = _glottal(n, rate, 130.0, 1100.0)
+    other = _glottal(n, rate, 200.0, 1900.0)
+    flags = [ear.feed(mine[i:i + hop], rate=rate) for i in range(0, n, hop)]
+    _check(any(flags), f"голос без опоры — речь ({ear.p_mic:.2f})")
+    ear.reset()
+    flags = []
+    saw_own = False
+    for i in range(0, n, hop):
+        flags.append(ear.feed(mine[i:i + hop], mine[i:i + hop], rate=rate))
+        saw_own = saw_own or bool(ear.own)
+    _check(not any(flags) and saw_own, f"копия опоры — свой голос (луч {ear.p_mic:.2f}, похожесть {ear.corr:.2f})")
+    late = np.zeros(n, np.float32)
+    lag = 320
+    late[lag:] = mine[:-lag]
+    ear.reset()
+    flags = []
+    saw_own = False
+    for i in range(0, n, hop):
+        flags.append(ear.feed(late[i:i + hop], mine[i:i + hop], rate=rate))
+        saw_own = saw_own or bool(ear.own)
+    _check(not any(flags) and saw_own, f"голос опоры с отставанием 20 мс всё ещё свой (похожесть {ear.corr:.2f})")
+    ear.reset()
+    seen = []
+    corr = 1.0
+    for i in range(0, n, hop):
+        seen.append(ear.feed(other[i:i + hop], mine[i:i + hop], rate=rate))
+        corr = min(corr, ear.corr)
+    _check(any(seen), f"чужой голос поверх опоры — человек (лучшая похожесть {corr:.2f})")
+    rng = np.random.default_rng(1)
+    noise = rng.normal(0, 0.02, n).astype(np.float32)
+    ear.reset()
+    top = 0.0
+    flags = []
+    for i in range(0, n, hop):
+        flags.append(ear.feed(noise[i:i + hop], rate=rate))
+        top = max(top, ear.p_mic)
+    _check(not any(flags), f"шум не речь (балл до {top:.2f})")
+    ear.reset()
+    flags = []
+    saw_own = False
+    for i in range(0, n, hop):
+        flags.append(ear.feed(other[i:i + hop], mine[i:i + hop], rate=rate, raw=mine[i:i + hop]))
+        saw_own = saw_own or bool(ear.own)
+    _check(
+        not any(flags) and saw_own,
+        f"после постфильтра модель слышит чужой голос, но луч до фильтра — свой ({ear.corr:.2f})",
+    )
+    ear.reset()
+    flags = []
+    for i in range(0, n, hop):
+        flags.append(ear.feed(other[i:i + hop], mine[i:i + hop], rate=rate, raw=other[i:i + hop]))
+    _check(any(flags), f"чужой голос и до фильтра, и после — человек ({ear.corr:.2f})")
+
+
+def check_post_once():
+    """Пока играет колонка, постфильтр проходит кадр один раз: и речь, и слово."""
+    ear = Hearing(loud=True, leds=False)
+    calls = {"n": 0}
+    orig = ear.post.feed
+
+    def wrapped(beam, ref):
+        calls["n"] += 1
+        return orig(beam, ref)
+
+    ear.post.feed = wrapped
+    rng = np.random.default_rng(9)
+    frame = rng.normal(0, 0.01, (960, 4)).astype(np.float32)
+    ref = rng.normal(0, 0.05, 960).astype(np.float32)
+    frames = 8
+    for _ in range(frames):
+        ear.push(frame, ref, playing=True)
+    _check(calls["n"] == frames, f"постфильтр один раз на кадр, сейчас {calls['n']}")
+    ear.close()
+
+
 def check_pipeline():
     """Проверяет, что громкий луч проходит слово, едет к 35° и не прыгает на дальний голос."""
     det = LoudWake(rms=0.02, hold_s=0.25)
@@ -193,7 +333,7 @@ def check_pipeline():
     _check(confirmed is not None, "громкий луч проходит проверку сдвигов")
     err = math.degrees(angle_diff(confirmed.azimuth, math.radians(20.0)))
     _check(err < 25.0, f"после слова азимут около 20° (ошибка {err:.1f}°)")
-    moved = _wave(math.radians(35.0), 8192 + hop, rate)
+    moved = _say(math.radians(35.0), rate, rate)
     last = confirmed.azimuth
     for i in range(0, len(moved), hop):
         step = ear.push(moved[i:i + hop])
@@ -717,6 +857,8 @@ def main():
     check_refine()
     check_beams()
     check_seek()
+    check_vad()
+    check_post_once()
     check_pipeline()
     print("самопроверка пройдена")
     return 0

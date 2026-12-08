@@ -20,10 +20,13 @@
   .hint { margin-top: 8px; font-size: 12px; }
   .legend { display: flex; flex-wrap: wrap; gap: 10px 14px; margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; color: #b7b0a4; }
   .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+  .circle { background: #c9a6ff; }
   .beam { background: #9ecbff; }
-  .word { background: #7dcea0; }
+  .word { background: #5bccc8; }
   .refine { background: #f0a05a; }
-  .wake { background: #7dcea0; }
+  .miss { background: #e07a72; }
+  .filter { background: #d0894a; }
+  .wake { background: #d6d36a; }
   #log { list-style: none; margin: 0; padding: 0; }
   #log li { display: grid; grid-template-columns: 92px 1fr; gap: 2px 12px; padding: 10px 0; border-top: 1px solid #2c3138; }
   #log li.empty { display: block; color: #b7b0a4; }
@@ -40,19 +43,20 @@
 </style>
 <main>
   <h1>Микрофонный тракт</h1>
-  <p>Детектор, направление луча и звук детектора идут по одной шкале времени. Зелёные точки на направлении — луч слышит речь, а не фон.</p>
+  <p>Детектор, направление луча и звук детектора идут по одной шкале времени. Фиолетовое кольцо — луч смотрит во все стороны. Зелёные точки — в этом кадре услышана речь.</p>
   <p id="status">жду кадры</p>
   <div class="grid">
     <div class="sync">
     <section>
       <h2>Детектор</h2>
       <canvas id="score"></canvas>
-      <p class="hint">Синяя линия — оценка кодового слова. Жёлтая черта — слабое слово, зелёная — порог принятия.</p>
+      <p class="hint">Синяя линия — оценка кодового слова. Жёлтая черта — слабое слово, бирюзовая — порог принятия. Точка на линии — решение: бирюза принятое слово, оранжевая уточнение, красная отказ.</p>
     </section>
     <section>
       <h2>Куда смотрит луч</h2>
       <canvas id="aim"></canvas>
       <ul class="legend">
+        <li><i class="circle"></i>луч во все стороны</li>
         <li><i class="beam"></i>азимут, каждый кадр</li>
         <li><i class="speech"></i>здесь услышана речь</li>
       </ul>
@@ -69,21 +73,23 @@
       <h2>Откуда звук</h2>
       <canvas id="rose"></canvas>
       <ul class="legend">
+        <li><i class="circle"></i>луч во все стороны</li>
         <li><i class="beam"></i>луч сейчас</li>
         <li><i class="speech"></i>речь</li>
-        <li><i class="word"></i>принятый азимут</li>
-        <li><i class="refine"></i>уточнённый азимут</li>
+        <li><i class="word"></i>принято</li>
+        <li><i class="refine"></i>уточнено</li>
+        <li><i class="miss"></i>не подтвердилось</li>
       </ul>
-      <p class="hint">90° — верх кольца, если смотреть на плату сверху. Пустое кольцо — луч до уточнения.</p>
+      <p class="hint">90° — верх кольца, если смотреть на плату сверху. Фиолетовый круг — микрофоны сложены во все стороны, отдельного луча нет.</p>
     </section>
     <section>
       <h2>Эхоподавление</h2>
       <canvas id="erle"></canvas>
       <ul class="legend">
-        <li><i class="refine"></i>фильтр, тише микрофона</li>
+        <li><i class="filter"></i>фильтр, тише микрофона</li>
         <li><i class="wake"></i>детектор, тише опоры</li>
       </ul>
-      <p class="hint">Оранжевая линия — линейный фильтр: насколько остаток тише микрофона. Зелёная — луч и постфильтр, уже перед детектором, насколько этот звук тише опоры. Подъём громкости к уровню слова в зелёную линию не входит.</p>
+      <p class="hint">Коричневая линия — линейный фильтр: насколько остаток тише микрофона. Жёлтая — луч и постфильтр, уже перед детектором, насколько этот звук тише опоры. Подъём громкости к уровню слова в жёлтую линию не входит.</p>
     </section>
   </div>
   <section class="sound">
@@ -94,6 +100,11 @@
   </section>
   <section class="sound">
     <h2>Решения</h2>
+    <ul class="legend">
+      <li><i class="word"></i>принято</li>
+      <li><i class="refine"></i>уточнено</li>
+      <li><i class="miss"></i>не подтвердилось</li>
+    </ul>
     <ol id="log"><li class="empty">Пока не было решения.</li></ol>
   </section>
   <div class="sound">
@@ -111,6 +122,15 @@
 </main>
 <script>
 const MODES = {listen: "слушает", refine: "уточняет", confirm: "дослушивает", track: "держит луч"};
+const CIRCLE = "#c9a6ff";
+const BEAM = "#9ecbff";
+const SPEECH = "#7dcea0";
+const WORD = "#5bccc8";
+const REFINE = "#f0a05a";
+const MISS = "#e07a72";
+const FILTER = "#d0894a";
+const WAKE_DB = "#d6d36a";
+const SCOUT = "#e6c15a";
 
 function esc(s) {
   return String(s).replace(/[&<>]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c]));
@@ -131,9 +151,9 @@ function kindName(k) {
   return "принято";
 }
 function kindColor(k) {
-  if (k === "refined") return "#f0a05a";
-  if (k === "miss") return "#e07a72";
-  return "#7dcea0";
+  if (k === "refined") return REFINE;
+  if (k === "miss") return MISS;
+  return WORD;
 }
 function fit(canvas) {
   const dpr = window.devicePixelRatio || 1;
@@ -200,9 +220,9 @@ function drawScore(data) {
     g.font = "11px sans-serif";
     g.fillText(Number(v).toFixed(2), 2, y(v) + 4);
   }
-  hline(data.scout, "#e6c15a");
-  hline(data.threshold, "#7dcea0");
-  g.strokeStyle = "#9ecbff";
+  hline(data.scout, SCOUT);
+  hline(data.threshold, WORD);
+  g.strokeStyle = BEAM;
   g.lineWidth = 1.6;
   g.beginPath();
   let pen = false;
@@ -219,7 +239,7 @@ function drawScore(data) {
     if (e.ms < now - span) continue;
     const color = kindColor(e.kind);
     if (e.was != null) {
-      g.strokeStyle = "#9ecbff";
+      g.strokeStyle = SCOUT;
       g.lineWidth = 1.5;
       g.beginPath();
       g.arc(x(e.ms), y(e.was), 4.5, 0, Math.PI * 2);
@@ -260,8 +280,25 @@ function drawAim(data) {
     g.lineTo(w - right, y(deg));
     g.stroke();
   });
-  const pts = (data.beams || []).filter((p) => p[1] != null && p[0] >= now - SPAN);
-  g.strokeStyle = "#9ecbff";
+  const recent = (data.beams || []).filter((p) => p[0] >= now - SPAN);
+  const pts = recent.filter((p) => p[1] != null);
+  g.strokeStyle = "rgba(201, 166, 255, 0.9)";
+  g.lineWidth = 2;
+  for (const p of recent) {
+    if (p[1] != null) continue;
+    const px = x(p[0]);
+    g.beginPath();
+    g.moveTo(px, h - bottom - 7);
+    g.lineTo(px, h - bottom - 1);
+    g.stroke();
+    if (p[2]) {
+      g.fillStyle = SPEECH;
+      g.beginPath();
+      g.arc(px, (top + h - bottom) / 2, 3.2, 0, Math.PI * 2);
+      g.fill();
+    }
+  }
+  g.strokeStyle = BEAM;
   g.lineWidth = 1.6;
   g.beginPath();
   let prev = null;
@@ -272,7 +309,7 @@ function drawAim(data) {
     prev = p[1];
   }
   g.stroke();
-  g.fillStyle = "#7dcea0";
+  g.fillStyle = SPEECH;
   for (const p of pts) {
     if (!p[2]) continue;
     g.beginPath();
@@ -358,8 +395,8 @@ function drawErle(data) {
     }
     g.stroke();
   }
-  stroke(data.erle, "#f0a05a");
-  stroke(data.wake, "#7dcea0");
+  stroke(data.erle, FILTER);
+  stroke(data.wake, WAKE_DB);
   g.fillStyle = "#9a9388";
   g.font = "11px sans-serif";
   g.fillText(hi.toFixed(0) + " дБ", 2, top + 10);
@@ -392,7 +429,7 @@ function drawListen(data) {
   g.moveTo(left, yLevel(-20));
   g.lineTo(w - right, yLevel(-20));
   g.stroke();
-  g.strokeStyle = "#9ecbff";
+  g.strokeStyle = BEAM;
   g.lineWidth = 1.4;
   g.beginPath();
   let pen = false;
@@ -403,7 +440,7 @@ function drawListen(data) {
     else g.lineTo(px, py);
   }
   g.stroke();
-  g.strokeStyle = "#e07a72";
+  g.strokeStyle = MISS;
   g.lineWidth = 1.6;
   g.beginPath();
   pen = false;
@@ -417,7 +454,7 @@ function drawListen(data) {
   g.fillStyle = "#9a9388";
   g.font = "11px sans-serif";
   g.fillText("0 дБ", 2, top + 10);
-  g.fillStyle = "#e07a72";
+  g.fillStyle = MISS;
   g.fillText("×8", w - right - 18, top + 10);
 }
 function drawRose(data) {
@@ -446,16 +483,34 @@ function drawRose(data) {
     g.arc(px, py, 2.4, 0, Math.PI * 2);
     g.fill();
   });
-  if (data.azimuth != null) {
+  if (data.azimuth == null) {
+    g.fillStyle = "rgba(201, 166, 255, 0.16)";
+    g.beginPath();
+    g.arc(cx, cy, r, 0, Math.PI * 2);
+    g.fill();
+    g.strokeStyle = CIRCLE;
+    g.lineWidth = 3;
+    g.beginPath();
+    g.arc(cx, cy, r, 0, Math.PI * 2);
+    g.stroke();
+    g.fillStyle = CIRCLE;
+    g.font = "13px sans-serif";
+    g.textAlign = "center";
+    g.fillText("во все стороны", cx, cy);
+    if (data.speech) {
+      g.fillStyle = SPEECH;
+      g.fillText("речь", cx, cy + 18);
+    }
+  } else {
     const [px, py] = polar(cx, cy, data.azimuth, r);
-    g.strokeStyle = data.speech ? "#7dcea0" : "#e7e1d6";
+    g.strokeStyle = data.speech ? SPEECH : BEAM;
     g.lineWidth = data.speech ? 3 : 2;
     g.beginPath();
     g.moveTo(cx, cy);
     g.lineTo(px, py);
     g.stroke();
     if (data.speech) {
-      g.fillStyle = "#7dcea0";
+      g.fillStyle = SPEECH;
       g.font = "13px sans-serif";
       g.textAlign = "center";
       g.fillText("речь", cx, cy + r * 0.42);
@@ -464,23 +519,34 @@ function drawRose(data) {
   const events = data.events || [];
   const latest = events.length ? events[events.length - 1] : null;
   events.forEach((e) => {
-    if (e.kind === "miss") return;
     if (e !== latest && e.ms < now - 20000) return;
     const big = e === latest;
+    const color = kindColor(e.kind);
     if (e.coarse != null && e.azimuth != null && angDiff(e.coarse, e.azimuth) > 8) {
       const [px, py] = polar(cx, cy, e.coarse, r * 0.72);
-      g.strokeStyle = "#9ecbff";
+      g.strokeStyle = color;
       g.lineWidth = 1.5;
       g.beginPath();
       g.arc(px, py, big ? 6 : 4, 0, Math.PI * 2);
       g.stroke();
     }
-    if (e.azimuth == null) return;
-    const [px, py] = polar(cx, cy, e.azimuth, r);
-    g.fillStyle = kindColor(e.kind);
+    const deg = e.azimuth != null ? e.azimuth : e.coarse;
+    if (deg == null) return;
+    const [px, py] = polar(cx, cy, deg, r);
+    g.fillStyle = color;
     g.beginPath();
     g.arc(px, py, big ? 7 : 4.5, 0, Math.PI * 2);
     g.fill();
+    if (e.kind === "miss") {
+      g.strokeStyle = "#1b1e22";
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.moveTo(px - 3, py - 3);
+      g.lineTo(px + 3, py + 3);
+      g.moveTo(px + 3, py - 3);
+      g.lineTo(px - 3, py + 3);
+      g.stroke();
+    }
   });
   g.textAlign = "left";
   g.textBaseline = "alphabetic";
@@ -526,7 +592,7 @@ function render(data) {
   if (data.patience) bits.push("серия " + (data.streak || 0) + " из " + data.patience);
   bits.push("оценка " + Number(data.score || 0).toFixed(2));
   if (data.beam_count) bits.push(data.beam_count + " направлений");
-  if (data.azimuth == null) bits.push("круг");
+  if (data.azimuth == null) bits.push("луч во все стороны");
   else bits.push("луч " + Math.round(data.azimuth) + "°");
   if (data.aims && data.aims.length)
     bits.push("помню " + data.aims.map((v) => Math.round(v) + "°").join(" "));
@@ -555,8 +621,9 @@ function render(data) {
   } else {
     log.innerHTML = events.slice().reverse().map((e) => {
       const ms = e.wait_ms != null ? e.wait_ms + " мс" : "—";
-      return "<li><b style=\"color:" + kindColor(e.kind) + "\">" + ms + "</b>" +
-        "<span>" + kindName(e.kind) + " · " + ago(e.ms, data.now || e.ms) + "</span>" +
+      const color = kindColor(e.kind);
+      return "<li><b style=\"color:" + color + "\">" + ms + "</b>" +
+        "<span><span style=\"color:" + color + "\">" + kindName(e.kind) + "</span> · " + ago(e.ms, data.now || e.ms) + "</span>" +
         "<p>" + decisionText(e) + "</p></li>";
     }).join("");
   }
