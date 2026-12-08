@@ -18,10 +18,12 @@ log = logging.getLogger("app.protocol")
 
 
 class Protocol:
+    """Разбирает JSON-сообщения сервера и передаёт их частям колонки."""
     def __init__(self, app: "App"):
         self.app = app
 
     def on_json(self, m: dict):
+        """Обрабатывает одно сообщение сервера по полю t."""
         app = self.app
         t = m["t"]
         with app._lock:
@@ -180,6 +182,7 @@ class Protocol:
 
 
     def on_update(self, m: dict):
+        """Передаёт кусок архива, установку или отмену обновления и шлёт ошибку серверу."""
         app = self.app
         t = m["t"]
         try:

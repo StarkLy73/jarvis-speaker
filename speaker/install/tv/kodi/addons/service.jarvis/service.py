@@ -40,10 +40,12 @@ LEDS = 12
 
 
 def log(msg, level=xbmc.LOGINFO):
+    """Пишет строку в журнал Kodi с меткой service.jarvis."""
     xbmc.log(f"[service.jarvis] {msg}", level)
 
 
 def reply(message, data=None):
+    """Шлёт ответ колонки через JSONRPC.NotifyAll от имени service.jarvis."""
     req = {"jsonrpc": "2.0", "id": 1, "method": "JSONRPC.NotifyAll",
            "params": {"sender": "service.jarvis", "message": message, "data": data or {}}}
     try:
@@ -110,6 +112,7 @@ def load_chars():
 
 
 def clip(text, n):
+    """Схлопывает пробелы и обрезает текст до n символов."""
     text = " ".join(str(text or "").split())
     return text if len(text) <= n else text[:n - 1].rstrip() + "…"
 
@@ -132,6 +135,7 @@ class Model:
         self.chars = None                    # знаки своего шрифта подписей (None — шрифт оформления)
 
     def overlay(self, d):
+        """Обновляет состояние, услышанную фразу и печатаемый ответ."""
         st = str(d.get("state") or "")
         now = self.clock()
         if st in ("wake",):
@@ -163,15 +167,18 @@ class Model:
             self.hide_at = now + LINGER_EMPTY
 
     def show_list(self, d):
+        """Запоминает заголовок и пункты списка до конца отведённого времени."""
         self.title = clip(d.get("title") or "", 80)
         self.items = [clip(x, 70) for x in (d.get("items") or [])][:8]
         self.list_until = self.clock() + float(d.get("seconds") or LIST_SECONDS) if self.items else 0.0
 
     def show_toast(self, d):
+        """Запоминает короткую надпись до конца отведённого времени."""
         self.toast = clip(d.get("text") or "", 80)
         self.toast_until = self.clock() + float(d.get("seconds") or TOAST_SECONDS) if self.toast else 0.0
 
     def tick(self):
+        """Скрывает ответ, список и надпись, когда их время истекло."""
         now = self.clock()
         if self.hide_at is not None and now >= self.hide_at:
             self.state, self.hide_at = "hidden", None
@@ -187,9 +194,11 @@ class Model:
         return self.state if self.state in ACTIVE else "ready"
 
     def visible(self) -> bool:
+        """Возвращает истину, если на экране ассистент, список или надпись."""
         return self.state != "hidden" or bool(self.items) or bool(self.toast)
 
     def props(self) -> dict:
+        """Собирает свойства окна: состояние, подписи, список и надпись."""
         heard, reply = self.heard, self.reply
         if self.chars:
             q = '"' if '"' in self.chars else ""
@@ -205,11 +214,14 @@ class Model:
 
 
 class Overlay(xbmcgui.WindowXMLDialog):
+    """Диалог ассистента поверх картинки Kodi."""
+
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
         self.on_key = None
 
     def onAction(self, action):
+        """Прячет ассистента по нажатию, вызывая on_key."""
         # окно Python в Kodi модальное: первое нажатие пульта прячет ассистента,
         # следующие уже идут в Kodi как обычно
         if self.on_key:
@@ -217,6 +229,8 @@ class Overlay(xbmcgui.WindowXMLDialog):
 
 
 class Service(xbmc.Monitor):
+    """Принимает команды колонки и показывает ассистента в Kodi."""
+
     def __init__(self):
         super().__init__()
         self.model = Model()
@@ -272,6 +286,7 @@ class Service(xbmc.Monitor):
     # ---------- уведомления ----------
 
     def onNotification(self, sender, method, data):
+        """Разбирает уведомление от sender jarvis и передаёт его в handle."""
         if sender != "jarvis":
             return
         msg = method.split(".", 1)[-1]
@@ -287,6 +302,7 @@ class Service(xbmc.Monitor):
             log(f"{msg}: {e}", xbmc.LOGERROR)
 
     def handle(self, msg, d):
+        """Обрабатывает overlay, list, toast, builtin, install и ping."""
         if msg == "overlay":
             with self.lock:
                 self.model.overlay(d)
@@ -355,6 +371,7 @@ class Service(xbmc.Monitor):
             self._next_prompt = time.monotonic() + 1.5      # окно закрывается не мгновенно
 
     def run(self):
+        """Сообщает hello и обновляет окно, пока Kodi не завершит сервис."""
         log(f"запущен, версия {VERSION}")
         reply("hello", {"version": VERSION})
         start = time.monotonic()

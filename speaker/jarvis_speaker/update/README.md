@@ -23,12 +23,4 @@
 
 ## Как работать отдельно
 
-```bash
-python tests/test_update.py
-```
-
-Часть сценариев с `apply-update.sh` — только Linux + bash.
-
-## Тесты
-
-- `tests/test_update.py`
+Обновление ставит root-помощник `speaker/install/apply-update.sh`. Это только Linux и bash.

@@ -59,6 +59,7 @@ def display_status(drm_dir="/sys/class/drm"):
 
 
 def addon_version(addon_dir: Path):
+    """Читает атрибут version из addon.xml или возвращает None."""
     try:
         x = (addon_dir / "addon.xml").read_text("utf-8")
     except OSError:
@@ -121,6 +122,7 @@ class Typist:
         self.reset()
 
     def reset(self):
+        """Очищает поток, накопленные фразы и уже показанный текст."""
         self.stream = None
         self.done = ""                   # фразы прошлых потоков этого ответа: целиком
         self.phrases = []                # [[поток, начало в байтах, текст]]
@@ -131,6 +133,7 @@ class Typist:
 
     # ---- события колонки (любые потоки) ----
     def caption(self, text, first=False):
+        """Добавляет фразу ответа к текущему потоку или помечает её как следующую."""
         text = " ".join(str(text or "").split())
         if not text:
             return
@@ -146,6 +149,7 @@ class Typist:
             self.active = True
 
     def stream_start(self, stream_id):
+        """Привязывает ещё не начатые фразы к потоку, который только что стартовал."""
         with self._lock:
             old = [p for p in self.phrases if p[0] not in (self.NEXT, stream_id)]
             if old:                      # прошлый поток этого ответа: его фразы — целиком
@@ -158,6 +162,7 @@ class Typist:
             self.stream, self.ended = stream_id, None
 
     def stream_end(self, stream_id):
+        """Запоминает, сколько байт этого потока уже принято к моменту tts_end."""
         with self._lock:
             if stream_id == self.stream and self.out is not None:
                 rx = self.out.received(stream_id)
@@ -183,6 +188,7 @@ class Typist:
 
     # ---- поток ТВ: что показать сейчас -> текст или None (не изменилось) ----
     def tick(self):
+        """По позиции звука возвращает новый видимый текст ответа или None."""
         with self._lock:
             mine = [p for p in self.phrases if p[0] == self.stream and self.stream is not None]
             if not self.active or not mine:
@@ -221,6 +227,7 @@ class Typist:
 
 
 class TV:
+    """Следит за Kodi, приглушает его на время разговора и показывает оверлей."""
     def __init__(self, cfg: dict, state_dir, send=None, simulate=False):
         tc = dict(cfg.get("tv") or {})
         self.cfg = tc
@@ -273,6 +280,7 @@ class TV:
     # ================= жизненный цикл =================
 
     def start(self):
+        """Создаёт каталог состояния телевизора и запускает его поток, если телевизор включён."""
         if not self.enabled or self._thread is not None:
             return
         try:
@@ -283,6 +291,7 @@ class TV:
         self._thread.start()
 
     def stop(self):
+        """Останавливает поток телевизора, возвращает громкость Kodi и закрывает RPC."""
         self._stop.set()
         self._q.put(("stop",))
         self._ctl.put(None)
@@ -295,9 +304,11 @@ class TV:
 
     @property
     def running(self) -> bool:
+        """Возвращает, подключено ли сейчас соединение JSON-RPC к Kodi."""
         return self.rpc.connected
 
     def describe(self) -> dict:
+        """Возвращает состояние монитора, Kodi, плеера и громкости."""
         p = dict(self.player) if self.player else None
         return {"enabled": self.enabled, "display": self.display, "kodi": self.kodi,
                 "version": self.version, "addon": self.addon, "player": p,
@@ -307,10 +318,12 @@ class TV:
     # ================= вызовы из колонки (любые потоки) =================
 
     def on_state(self, state: str):
+        """Кладёт новое состояние колонки в очередь потока телевизора."""
         if self.enabled:
             self._q.put(("state", state))
 
     def on_heard(self, text: str):
+        """Кладёт распознанную фразу в очередь оверлея."""
         if self.enabled and text:
             self._q.put(("overlay", {"heard": text}))
 
@@ -321,6 +334,7 @@ class TV:
             self._q.put(("typing",))
 
     def attach_out(self, out):
+        """Передаёт наборщику текста выход звука, чтобы печать шла по позиции речи."""
         self.typist.out = out
 
     def on_stream(self, stream_id, own: bool):
@@ -330,14 +344,17 @@ class TV:
             self._q.put(("typing",))
 
     def on_stream_end(self, stream_id):
+        """Сообщает наборщику, что поток звука закончился."""
         if self.enabled:
             self.typist.stream_end(stream_id)
 
     def on_interrupt(self):
+        """Останавливает печать ответа на экране."""
         if self.enabled:
             self.typist.stop()
 
     def on_meteo(self, row: dict):
+        """Кладёт строку климата дома в очередь сведений для заставки."""
         txt = fmt_home(row)
         if txt and self.enabled:
             self._q.put(("info", {"home": {"text": txt, "ts": time.time()}}))
@@ -372,6 +389,7 @@ class TV:
                 log.exception("ТВ: команда %s", m.get("op"))
 
     def sync_landscapes(self, base_url: str, headers: dict, rev=None):
+        """Кладёт загрузку пейзажей с сервера в очередь потока телевизора."""
         if self.enabled:
             self._q.put(("landscapes", base_url, headers, rev))
 
@@ -755,6 +773,7 @@ class TV:
 
     @property
     def overlay_shown(self) -> bool:
+        """Возвращает, включён ли сейчас оверлей ассистента."""
         return self._overlay_on
 
     def _on_state(self, st):

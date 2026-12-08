@@ -88,22 +88,28 @@ class NullRing:
     led_zero_deg = 0.0
 
     def set_state(self, state, fade=None):
+        """Ничего не делает."""
         pass
 
     def set_brightness(self, value):
+        """Ничего не делает."""
         pass
 
     def flash(self, color=None, decay=0.17):
+        """Ничего не делает."""
         pass
 
     def show_volume(self, value, previous=None):
+        """Ничего не делает."""
         pass
 
     def close(self):
+        """Ничего не делает."""
         pass
 
 
 class Ring(RingAnim):
+    """Пишет кадры анимации в кольцо APA102 по SPI."""
     def __init__(self, count=12, brightness=12, idle="off",
                  spi=(0, 1), power=None, simulate=False):
         super().__init__(count, idle)
@@ -135,6 +141,7 @@ class Ring(RingAnim):
         self._thread.start()
 
     def set_brightness(self, value):
+        """Ставит аппаратную яркость APA102 в пределах от 0 до 31."""
         self.brightness = max(0, min(31, int(value)))
 
     def _on_state(self, state):
@@ -175,6 +182,7 @@ class Ring(RingAnim):
         return super()._listen(t)
 
     def close(self):
+        """Гасит кольцо, останавливает поток кадров и закрывает SPI и пин питания."""
         self.set_state("ready", fade=0.3)
         time.sleep(0.4)
         self._running = False

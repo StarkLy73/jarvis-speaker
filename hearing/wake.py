@@ -30,11 +30,13 @@ EMB_STRIDE = 8
 
 
 def model_window_samples(n_embeddings: int) -> int:
+    """Сколько отсчётов 16 кГц нужно, чтобы набрать столько кадров признаков."""
     n = max(1, int(n_embeddings))
     return (MEL_WIN + (n - 1) * EMB_STRIDE) * MEL_HOP
 
 
 def model_dirs(explicit: str | os.PathLike | None = None) -> list[Path]:
+    """Собирает каталоги моделей: заданный путь, переменная окружения и обычные места."""
     dirs = []
     if explicit:
         dirs.append(Path(explicit))
@@ -114,11 +116,13 @@ class OwwEngine:
         return self._embed(wins)
 
     def reset(self):
+        """Сбрасывает накопленный звук, спектр и признаки к начальному прогреву."""
         self._raw = np.zeros(0, dtype=np.int16)
         self._mel_buf = np.ones((76, 32), dtype=np.float32)
         self._feat = self._feat_init.copy()
 
     def process(self, chunk) -> dict[str, float]:
+        """Дописывает кадр в модель и возвращает оценку каждой фразы."""
         self._raw = np.concatenate((self._raw, chunk))[-(STEP + MEL_CONTEXT):]
         self._mel_buf = np.vstack((self._mel_buf, self._melspec(self._raw)))[-MEL_MAX:]
         win = self._mel_buf[-76:]
@@ -130,6 +134,7 @@ class OwwEngine:
         return scores
 
     def score_clip(self, pcm) -> dict:
+        """Считает оценки по целому куску и возвращает поток в прежнее состояние."""
         saved = (self._raw.copy(), self._mel_buf.copy(), self._feat.copy())
         try:
             self.reset()
@@ -194,16 +199,19 @@ class WakeWord:
             log.info("Моделей кодового слова нет (искал в %s)", ", ".join(str(d) for d in dirs))
 
     def model_window_samples(self) -> int:
+        """Длина окна в отсчётах по самой длинной загруженной модели."""
         n = 16
         if self.engine is not None:
             n = max(int(item[2]) for item in self.engine.models.values())
         return model_window_samples(n)
 
     def threshold(self, name: str | None = None) -> float:
+        """Порог названного слова, а если его нет в списке — 0,5."""
         name = name or self.word
         return float(self.thresholds.get(name, 0.5))
 
     def reset(self):
+        """Очищает буфер, серию кадров и состояние модели."""
         self._buf = np.zeros(0, np.int16)
         self._steps = 0
         self.streak = 0
@@ -301,6 +309,7 @@ class WakeWord:
         return True
 
     def score_pcm(self, pcm: np.ndarray) -> float:
+        """Оценка текущего слова по целому куску; ноль, если модель не запущена."""
         if self.engine is None:
             return 0.0
         scores = self.engine.score_clip(pcm)
@@ -325,15 +334,19 @@ class LoudWake:
         self.words = ["debug"]
 
     def model_window_samples(self) -> int:
+        """Окно в 0,6 с на частоте этого детектора."""
         return int(0.6 * self.rate)
 
     def threshold(self, name: str | None = None) -> float:
+        """Всегда возвращает 0,5."""
         return 0.5
 
     def reset(self):
+        """Обнуляет счётчик громких отсчётов."""
         self.run = 0
 
     def feed(self, pcm: np.ndarray, floor: float | None = None) -> bool:
+        """Срабатывает, когда луч держит заданную громкость достаточно долго, и затем секунду молчит."""
         x = np.asarray(pcm).reshape(-1)
         if np.issubdtype(x.dtype, np.integer):
             x = x.astype(np.float32) / 32768.0
@@ -364,9 +377,11 @@ class LoudWake:
         return False
 
     def peak_score(self, pcm: np.ndarray) -> float:
+        """Оценка всего куска тем же правилом, что и у одного прохода."""
         return self.score_pcm(pcm)
 
     def score_pcm(self, pcm: np.ndarray) -> float:
+        """Единица, если кусок длиннее десятой секунды и громкость не ниже 0,45 порога, иначе ноль."""
         x = np.asarray(pcm, np.float32).reshape(-1)
         if np.max(np.abs(x)) > 2.0:
             x = x / 32768.0

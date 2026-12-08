@@ -278,6 +278,7 @@ class MicBank:
         self.park()
 
     def reset(self) -> None:
+        """Обнуляет веса и память фильтров и выбрасывает незакрытый блок."""
         self._pend = np.zeros((0, self.channels), np.float32)
         self._xref = np.zeros(0, np.float32)
         for flt in self.filters:
@@ -317,6 +318,7 @@ class MicBank:
             flt._lost = 0
 
     def process(self, mics: np.ndarray, ref: np.ndarray, adapt: bool = True) -> np.ndarray:
+        """Вычитает эхо по каждому каналу и возвращает остаток той же длины, что пришёл."""
         mics = np.asarray(mics, np.float32)
         ref = np.asarray(ref, np.float32).reshape(-1)
         if len(ref) < len(mics):

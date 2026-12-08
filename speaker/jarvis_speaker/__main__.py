@@ -11,6 +11,7 @@ from .core.app import App
 
 
 def main():
+    """Разбирает аргументы командной строки и запускает колонку, проверку или демо."""
     ap = argparse.ArgumentParser(prog="jarvis_speaker")
     ap.add_argument("--config", help="путь к speaker.toml")
     ap.add_argument("--server", help="адрес сервера (иначе автопоиск)")

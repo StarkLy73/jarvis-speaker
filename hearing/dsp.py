@@ -44,10 +44,12 @@ class LinearPhaseDecimator:
         self.phase = 0
 
     def reset(self):
+        """Стирает хвост фильтра и фазу выбора отсчётов."""
         self.hist = None
         self.phase = 0
 
     def feed(self, x: np.ndarray) -> np.ndarray:
+        """Фильтрует блок одним фильтром на все каналы и оставляет каждый n-й отсчёт."""
         x = np.asarray(x, np.float32)
         single = x.ndim == 1
         if single:
@@ -130,6 +132,7 @@ class CommonHPF:
         return y
 
     def reset(self, channels: int | None = None):
+        """Обнуляет память фильтра и при необходимости меняет число каналов."""
         n = self.z.shape[0] if channels is None else int(channels)
         self.z = np.zeros(n, np.float32)
         self.prev = np.zeros(n, np.float32)
@@ -145,6 +148,7 @@ class ChanRing:
         self.i = 0
 
     def write(self, x: np.ndarray):
+        """Дописывает блок в кольцо; если он длиннее кольца, остаётся только хвост."""
         x = np.asarray(x, np.float32)
         n = len(x)
         if n <= 0:
@@ -165,6 +169,7 @@ class ChanRing:
         self.n += n
 
     def latest(self, n: int) -> np.ndarray:
+        """Отдаёт последние отсчёты кольца по порядку, не больше уже записанного."""
         n = min(int(n), self.cap, self.n)
         if n <= 0:
             return np.zeros((0, self.buf.shape[1]), np.float32)
@@ -175,11 +180,13 @@ class ChanRing:
 
 
 def pcm16(x: np.ndarray) -> np.ndarray:
+    """Округляет дробный звук до 16-битных целых отсчётов."""
     y = np.asarray(x, np.float32).reshape(-1)
     return np.clip(np.round(y * 32768.0), -32768, 32767).astype(np.int16)
 
 
 def dbfs(x: np.ndarray) -> float:
+    """Уровень блока в децибелах к полной шкале; пустой блок считает тишиной −100."""
     x = np.asarray(x, np.float64).reshape(-1)
     if not len(x):
         return -100.0
@@ -202,6 +209,7 @@ class WakeBoost:
         self.gain_db = 0.0
 
     def apply(self, x: np.ndarray) -> np.ndarray:
+        """Плавно поднимает тихий кадр к целевому уровню и не даёт пику перейти −3 дБ."""
         x = np.asarray(x, np.float32).reshape(-1)
         db = dbfs(x)
         if db > self.level:
@@ -244,10 +252,12 @@ class MonoNorm:
         return min(self.max_db, max(-12.0, self.target - db))
 
     def once(self, x: np.ndarray) -> np.ndarray:
+        """Умножает весь блок на усиление к целевому уровню и это усиление не запоминает."""
         x = np.asarray(x, np.float32).reshape(-1)
         return x * np.float32(10 ** (self._want(dbfs(x)) / 20.0))
 
     def apply(self, x: np.ndarray) -> np.ndarray:
+        """Плавно ведёт усиление от прошлого значения к новому вдоль блока."""
         x = np.asarray(x, np.float32).reshape(-1)
         prev = float(self.gain_db)
         want = self._want(dbfs(x))

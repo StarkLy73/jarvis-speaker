@@ -76,6 +76,7 @@ class _Speech:
         self.noise = None
 
     def voiced(self, rms: float) -> bool:
+        """Подтягивает пол шума и отвечает, выше ли кадр этого пола."""
         rms = float(rms)
         if self.noise is None:
             self.noise = max(rms, 1e-8)
@@ -85,6 +86,7 @@ class _Speech:
         return rms > self.noise * 4.0 and rms > 1e-4
 
     def reset(self):
+        """Забывает пол шума."""
         self.noise = None
 
 
@@ -96,6 +98,8 @@ def _rms(x: np.ndarray) -> float:
 
 
 class Hearing:
+    """Ведёт кадр от микрофонов до моно: кодовое слово, проверка и слежение."""
+
     def __init__(self, detector=None, leds: bool = True, model_dir=None,
                  names=None, loud: bool = False, pause_s: float = PAUSE_S,
                  threshold: float = 0.5, patience: int = 1, scout: float = 0.1):
@@ -175,6 +179,7 @@ class Hearing:
             self.ring_hw.show_listen()
 
     def close(self):
+        """Гасит кольцо и закрывает его."""
         self.ring_hw.close()
 
     def release(self):

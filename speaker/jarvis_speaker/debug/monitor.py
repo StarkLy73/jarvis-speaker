@@ -38,6 +38,7 @@ MAX_CLIENTS = 6
 
 
 def local_ip() -> str:
+    """Возвращает локальный IPv4, который сокет выбирает для адреса 192.0.2.1."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("192.0.2.1", 9))
@@ -68,12 +69,15 @@ class Monitor:
     # ---------- вкл/выкл ----------
     @property
     def running(self) -> bool:
+        """Возвращает, поднят ли HTTP-сервер монитора."""
         return self._server is not None
 
     def url(self) -> str:
+        """Собирает адрес страницы монитора с ключом доступа."""
         return f"http://{local_ip()}:{self.port}/?k={self.key}"
 
     def start(self, minutes: float) -> str:
+        """Поднимает HTTP-сервер и включает его на заданные минуты, ноль значит без срока."""
         self._until = time.time() + minutes * 60 if minutes > 0 else 0.0
         if not self._server:
             mon = self
@@ -88,6 +92,7 @@ class Monitor:
         return self.url()
 
     def stop(self):
+        """Останавливает HTTP-сервер и закрывает очереди живого звука."""
         srv, self._server = self._server, None
         if srv:
             # дожидаемся остановки цикла (до 1 с): иначе быстрый повторный запуск
@@ -109,10 +114,12 @@ class Monitor:
             self.stop()
 
     def left_s(self) -> int:
+        """Возвращает секунды до автоотключения или −1, если срока нет."""
         return max(0, int(self._until - time.time())) if self._until else -1
 
     # ---------- данные от колонки ----------
     def on_frame(self, frame: bytes, injected: bool):
+        """Кладёт кадр микрофона в очереди клиентов живого звука."""
         if not self._pcm_clients:
             return
         with self._lock:
@@ -123,6 +130,7 @@ class Monitor:
                     pass
 
     def on_wake_event(self, kind: str, data: dict):
+        """Запоминает оценки детектора или другое событие для страницы."""
         if not self._server:
             return
         with self._lock:
@@ -133,6 +141,7 @@ class Monitor:
                 self._events.append((self._seq, time.time(), kind, data))
 
     def add_event(self, kind: str, data: dict):
+        """Добавляет событие в ленту монитора."""
         self.on_wake_event(kind, data)
 
     def _since(self, seq):
@@ -169,6 +178,7 @@ class _Handler(BaseHTTPRequestHandler):
     server_version = "jarvis-monitor"
 
     def log_message(self, fmt, *args):
+        """Пишет строку HTTP-запроса в журнал отладки."""
         log.debug("%s %s", self.address_string(), fmt % args)
 
     # ---------- служебное ----------
@@ -201,6 +211,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ---------- GET ----------
     def do_GET(self):
+        """Отдаёт страницу, звук, события или запись, если ключ доступа верный."""
         if not self._authorized():
             return
         path = urlparse(self.path).path
@@ -273,6 +284,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ---------- POST ----------
     def do_POST(self):
+        """Принимает команды разбудить, снимок, громкость и подстановку WAV."""
         if not self._authorized():
             return
         path = urlparse(self.path).path

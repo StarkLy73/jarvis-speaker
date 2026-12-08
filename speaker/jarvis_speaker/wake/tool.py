@@ -31,6 +31,7 @@ def _bar(score, thr):
 
 
 def run_live(cfg) -> int:
+    """Печатать живые оценки с микрофона, пока поток не оборвётся или ввод не прервут."""
     try:
         det = _detector(cfg)
     except Exception as e:
@@ -92,6 +93,7 @@ def run_live(cfg) -> int:
 
 
 def load_wav(path, np):
+    """Прочитать WAV 16 бит и вернуть моно int16 16 кГц."""
     with wave.open(path, "rb") as w:
         sr, ch, sw = w.getframerate(), w.getnchannels(), w.getsampwidth()
         data = w.readframes(w.getnframes())
@@ -107,6 +109,7 @@ def load_wav(path, np):
 
 
 def run_files(cfg, paths) -> int:
+    """Прогнать записи через движок и напечатать пик оценки каждой модели."""
     try:
         det = _detector(cfg)
     except Exception as e:
@@ -144,6 +147,7 @@ def run_files(cfg, paths) -> int:
 
 
 def main(cfg, files=None) -> int:
+    """Проверить порог по списку файлов или с живого микрофона."""
     if files:
         return run_files(cfg, files)
     if not sys.stdout.isatty():

@@ -92,11 +92,13 @@ class Stage:
         self.db_min, self.db_step = c["db_min"], c["db_step"]
 
     def to_db(self, v: int) -> float:
+        """Целое регулятора в децибелы, а без шкалы дБ — в проценты хода."""
         if self.db_step:
             return round(self.db_min + (v - self.min) * self.db_step, 2)
         return round(100.0 * (v - self.min) / (self.max - self.min), 1)    # без шкалы: проценты
 
     def from_db(self, db: float) -> int:
+        """Децибелы или проценты хода в целое регулятора внутри min..max."""
         if self.db_step:
             v = round((db - self.db_min) / self.db_step) + self.min
         else:
@@ -104,6 +106,7 @@ class Stage:
         return int(min(self.max, max(self.min, v)))
 
     def describe(self) -> dict:
+        """Имена регуляторов, текущее значение и края шкалы."""
         vals = [x for c in self.controls for x in c["values"][:1]]
         cur = self.to_db(round(sum(vals) / len(vals))) if vals else None
         return {"names": [c["name"] for c in self.controls], "db": cur,
@@ -129,6 +132,7 @@ class AlsaMixer:
         return r.stdout
 
     def refresh(self):
+        """Заново прочитать amixer и собрать ступени PGA и цифровой громкости."""
         self.stages = {}
         if not self.card:
             self.error = "карта микрофона не найдена"
@@ -156,6 +160,7 @@ class AlsaMixer:
                 self.stages[k] = Stage(k, groups[k])
 
     def set_db(self, kind: str, db: float) -> float:
+        """Выставить ступень kind в децибелах и вернуть значение, вставшее на шкале."""
         st = self.stages.get(kind)
         if st is None:
             raise KeyError(kind)
@@ -167,6 +172,7 @@ class AlsaMixer:
         return st.to_db(v)
 
     def describe(self) -> dict:
+        """Описание найденных ступеней микшера."""
         return {k: s.describe() for k, s in self.stages.items()}
 
 
@@ -226,6 +232,7 @@ class ChannelMixer:
         self._n = 0
 
     def set_mix(self, mix: str):
+        """Поставить сведение mean или номер одного канала."""
         mix = str(mix)
         if mix != "mean" and not (mix.isdigit() and 1 <= int(mix) <= self.channels):
             raise ValueError(f"сведение: mean или 1..{self.channels}")
@@ -277,6 +284,7 @@ class ChannelMixer:
             self.alive = [lv > top - DEAD_DB for lv in self.levels]
 
     def describe(self) -> dict:
+        """Каналы, режим сведения, уровни и какие каналы ещё живые."""
         return {"channels": self.channels, "mix": self.mix,
                 "levels": [round(x, 1) for x in self.levels],
                 "alive": list(self.alive)}
@@ -424,6 +432,7 @@ class MicControl:
                 "pga_min": pga["min_db"] if pga else None, "pga_max": pga["max_db"] if pga else None}
 
     def describe(self) -> dict:
+        """Собрать карту, регуляторы, сведение, усиление и состояние АРУ."""
         mixer = self.mic.mixer.describe() if (self.mic is not None and self.mic.mixer is not None) \
             else {"channels": 1, "mix": "mean", "levels": [], "alive": []}
         gain = 20 * math.log10(self.mic.gain) if (self.mic is not None and self.mic.gain > 0) \

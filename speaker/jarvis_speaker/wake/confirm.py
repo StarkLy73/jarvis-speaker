@@ -11,6 +11,7 @@ POST_MS = 200
 
 
 def shift_samples(ms: float, rate: int = OUT_RATE) -> int:
+    """Перевести миллисекунды в число отсчётов частоты rate."""
     return int(round(float(ms) * int(rate) / 1000.0))
 
 
@@ -40,20 +41,24 @@ class CommandCapture:
         self.active = False
 
     def start(self, frame: bytes):
+        """Начать запись фразы с этого кадра."""
         self.active = True
         self.frames = [frame]
         self.after = 0
 
     def push(self, frame: bytes):
+        """Добавить кадр к фразе и посчитать его отсчёты, если запись уже идёт."""
         if not self.active:
             return
         self.frames.append(frame)
         self.after += len(frame) // 2
 
     def ready(self) -> bool:
+        """Запись идёт и после старта набрано не меньше нужных отсчётов."""
         return self.active and self.after >= self.need
 
     def finish(self, ok: bool) -> list[bytes]:
+        """Отдать накопленные кадры и очистить запись; при отказе вернуть пустой список."""
         frames = self.frames
         self.frames = []
         self.active = False

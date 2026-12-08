@@ -18,34 +18,32 @@
 Код клиента сгруппирован по функциональным блокам внутри `speaker/jarvis_speaker/`:
 
 ```
-jarvis-speaker/                 # корень поставки (zip / scp на Pi)
+jarvis-speaker/                 # корень поставки, на Pi это /home/jarvis/column
 ├── README.md                   # этот файл
 ├── common/                     # jarvis_proto — общий с сервером
-├── speaker/
-│   ├── jarvis_speaker/
-│   │   ├── core/               # оркестрация (App), status
-│   │   ├── config/             # TOML, Store, boards/
-│   │   ├── platform/           # board, ALSA devices
-│   │   ├── audio/              # mic/spk, AGC, volume, sounds
-│   │   ├── aec/                # эхоподавление
-│   │   ├── wake/               # кодовое слово, feedback (громкостью с 0.13.8 не перебиваем)
-│   │   ├── net/                # WebSocket Link + discovery; с 0.13.9 маршрут подсети через роутер
-│   │   ├── ui/                 # LED-кольцо (+ bootanim loader)
-│   │   ├── debug/              # monitor, clips, doctor
-│   │   ├── features/tv/        # Kodi overlay / screensaver
-│   │   ├── features/meteo/     # I2C метеостанция
-│   │   ├── update/             # OTA с сервера
-│   │   ├── bootanim.py         # ранняя анимация (systemd -I)
-│   │   └── *.py                # тонкие шимы совместимости старых импортов
-│   ├── install/                # install.sh, CLI, TV assets
-│   ├── models/                 # ONNX wake-модели
-│   └── README.md               # установка на Pi (подробно)
-├── tests/
-├── tones/                      # запасные WAV тонов (логика — в audio/sounds)
-└── tools/
+├── hearing/                    # служба jarvis-hearing: лучи, слово, эхо
+└── speaker/
+    ├── jarvis_speaker/
+    │   ├── core/               # оркестрация (App), status
+    │   ├── config/             # TOML, Store, boards/
+    │   ├── platform/           # board, ALSA devices
+    │   ├── audio/              # mic/spk, AGC, volume, sounds
+    │   ├── aec/                # эхо колонки, если микрофон не у слуха
+    │   ├── wake/               # кодовое слово, feedback
+    │   ├── net/                # WebSocket Link + discovery; маршрут подсети через роутер
+    │   ├── ui/                 # LED-кольцо (+ bootanim loader)
+    │   ├── debug/              # monitor, clips, doctor
+    │   ├── features/tv/        # Kodi overlay / screensaver
+    │   ├── features/meteo/     # I2C метеостанция
+    │   ├── update/             # OTA с сервера
+    │   ├── bootanim.py         # ранняя анимация (systemd -I)
+    │   └── *.py                # тонкие шимы совместимости старых импортов
+    ├── install/                # install.sh, CLI, TV assets
+    ├── models/                 # ONNX wake-модели
+    └── README.md               # установка на Pi
 ```
 
-В каждом блоке есть свой `README.md` (назначение, API, конфиг, тесты).
+На плате работают две службы. `jarvis-hearing` запускает `python -m hearing` из этой папки. `jarvis-speaker` запускает `python -m jarvis_speaker` и читает у слуха сокет и опору динамика. В каждом блоке есть свой `README.md`: назначение, состав и публичные функции.
 
 Точка сборки — `core/app.py` (`App`) + фасады `settings` / `requests_fs` / `dialog` / `protocol`.  
 Старые пути вроде `jarvis_speaker.audio_in` работают через шимы.
@@ -62,18 +60,9 @@ python -m jarvis_speaker --wake-file запись.wav
 
 На установленной Pi: `jarvis-speaker status | doctor | monitor | …` (см. `speaker/README.md`).
 
-## Тесты
+## Проверка
 
-Из корня поставки (`jarvis-speaker/`):
-
-```bash
-cd speaker   # или PYTHONPATH=speaker:common
-python ../tests/test_status.py
-python ../tests/test_volume.py
-python -m pytest ../tests -q
-```
-
-На Windows без ALSA/SPI/I2C часть тестов пропускается или требует моков; полный прогон — на Raspberry Pi OS / Linux.
+На колонке: `jarvis-speaker doctor` и `python -m hearing.selfcheck`. Слух без платы проверяется вторым. Страница слуха — `http://<колонка>:8770/`.
 
 ## Установка на Pi
 

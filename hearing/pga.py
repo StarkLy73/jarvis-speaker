@@ -21,6 +21,8 @@ QUIET_PEAK = 131696           # −12 дБFS
 
 
 class Pga:
+    """Меняет общее усиление микрофонов по пику кадра."""
+
     def __init__(self, apply, clock=time.monotonic):
         self.apply = apply
         self.clock = clock
@@ -30,6 +32,7 @@ class Pga:
         self.apply(self.db)
 
     def observe(self, peak: int):
+        """Снижает усиление у громкого пика и поднимает на децибел после пяти тихих секунд."""
         t = self.clock()
         peak = int(peak)
         if peak >= CLIP_PEAK and self.db > PGA_MIN:

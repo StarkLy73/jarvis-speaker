@@ -28,11 +28,13 @@ DEFAULT_FADE = {
 
 
 def scale(color, k):
+    """Умножает каналы цвета на коэффициент от 0 до 1."""
     k = max(0.0, min(1.0, k))
     return (int(color[0] * k), int(color[1] * k), int(color[2] * k))
 
 
 def mix(c1, c2, k):
+    """Смешивает два цвета: при k 0 остаётся первый, при k 1 берётся второй."""
     k = max(0.0, min(1.0, k))
     return tuple(int(a + (b - a) * k) for a, b in zip(c1, c2))
 
@@ -50,6 +52,7 @@ def hsv(h, s, v):
 
 
 def smoothstep(x):
+    """Сглаживает долю от 0 до 1 полиномом x²(3−2x)."""
     x = max(0.0, min(1.0, x))
     return x * x * (3 - 2 * x)
 
@@ -91,6 +94,7 @@ class RingAnim:
         self._fade_dur = 0.0
 
     def set_state(self, state, fade=None):
+        """Начинает плавный переход кольца в указанное состояние."""
         if fade is None:
             fade = DEFAULT_FADE.get(state, 0.5)
         with self._lock:

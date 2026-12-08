@@ -1,3 +1,4 @@
+"""Создание детектора кодового слова: набор с сервера, openWakeWord или заглушка."""
 import logging
 
 from .base import WakeWordDetector

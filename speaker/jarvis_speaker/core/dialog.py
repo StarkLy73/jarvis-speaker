@@ -60,6 +60,7 @@ def capture_gain_db(app) -> float:
 
 
 class Dialog:
+    """Ведёт реплику: кадры микрофона, кодовое слово и конец диалога."""
     def __init__(self, app: "App"):
         self.app = app
         self.wake_norm = WakeNorm()
@@ -84,6 +85,7 @@ class Dialog:
 
 
     def end_turn(self):
+        """Закрывает реплику и, если продолжения нет, возвращает приглушённую музыку."""
         app = self.app
         app.volume.release()
         app._turn_db_until = time.time() + 3
@@ -101,6 +103,7 @@ class Dialog:
 
 
     def fail(self, code: str):
+        """Обрывает реплику, останавливает звук и включает состояние ошибки."""
         app = self.app
         app.volume.release()
         log.warning("Ошибка диалога: %s", code)
@@ -130,6 +133,7 @@ class Dialog:
 
 
     def can_listen(self) -> bool:
+        """Возвращает, можно ли слушать слово: колонка в ready и паузы после звука прошли."""
         app = self.app
         now = time.time()
         return (app.resolver.state == "ready"
@@ -160,6 +164,7 @@ class Dialog:
         return getattr(self.app.mic, "array", None) is not None
 
     def on_frame(self, frame: bytes):
+        """Отдаёт кадр в открытую реплику или проверяет на нём кодовое слово."""
         app = self.app
         if self._pending is not None:
             self._pending.push(frame)
@@ -381,6 +386,7 @@ class Dialog:
 
     def start_turn(self, word="", follow_up=False, style=None, style_p=None, barge=False,
                    frames=None):
+        """Открывает реплику и шлёт серверу turn_start вместе с уже записанным звуком."""
         app = self.app
         self.silence_media()                # слушание всегда тише музыки и речи ассистента
         app.tv.on_interrupt()               # прежний ответ на экране больше не печатается
@@ -533,6 +539,7 @@ class Dialog:
 
 
     def wake_to_listen(self, tid):
+        """Переводит эту реплику из фазы wake в listen."""
         app = self.app
         with app._lock:
             if app.turn and app.turn["id"] == tid and \
@@ -541,6 +548,7 @@ class Dialog:
 
 
     def on_timeout(self, tid, code):
+        """Отменяет реплику по таймеру: без подтверждения слова тихо, иначе как ошибку."""
         app = self.app
         with app._lock:
             if app.turn and app.turn["id"] == tid:
@@ -643,6 +651,7 @@ class Dialog:
 
 
     def on_turn_stop(self, m):
+        """Прекращает приём микрофона и переходит к обдумыванию или к ожиданию проверки слова."""
         app = self.app
         if not app.turn or m.get("turn") != app.turn["id"]:
             return
@@ -666,6 +675,7 @@ class Dialog:
 
 
     def on_audio_finished(self, stream_id: str):
+        """Сообщает серверу, что поток доигран, и закрывает речь или ставит продолжение."""
         app = self.app
         if str(stream_id).startswith("aec-cal"):
             return                           # свип подстройки эхоподавления: сервер о нём не знает
@@ -690,6 +700,7 @@ class Dialog:
                 app._set_timer("follow", delay, lambda: app._follow_up(stream_id))
 
     def preroll(self, ms: int) -> list:
+        """Возвращает последние кадры микрофона за указанные миллисекунды."""
         app = self.app
         n = max(0, int(ms) // app.cfg["audio"]["chunk_ms"])
         pre = app.mic.preroll()
@@ -702,11 +713,13 @@ class Dialog:
 
 
     def barge_on(self) -> bool:
+        """Возвращает, просит ли слушание старое перебивание и включён ли его детектор."""
         app = self.app
         return bool(app._listen.get("barge")) and app.barge.enabled
 
 
     def turn_extra_db(self) -> float:
+        """Возвращает поправку громкости, пока реплика открыта или не истёк её срок."""
         app = self.app
         if app.turn is not None or time.time() < app._turn_db_until:
             return app._turn_db

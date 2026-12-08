@@ -41,8 +41,4 @@ No route to host`, ARP на адрес сервера пустой). Пакет 
 
 ## Как работать отдельно
 
-Мокать `Link` в тестах App; smoke: `tests/test_speaker_smoke.py`. Менять кадры — синхронно с `jarvis-server` и `common/jarvis_proto.py`.
-
-## Тесты
-
-Косвенно через App/smoke; прямого юнит-файла мало.
+Менять кадры — синхронно с `jarvis-server` и `common/jarvis_proto.py`. На колонке связь видна в `jarvis-speaker status` и `jarvis-speaker doctor`.

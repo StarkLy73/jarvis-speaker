@@ -23,6 +23,8 @@ def _pcm(buf) -> bytes:
 
 
 class Edge:
+    """Передаёт ход слуха на шину: приглушение, описание фразы и звук."""
+
     def __init__(self):
         self.client = Client("hearing", "1.0.0", ["hearing/1"])
         self.up = FrameServer(up_port())
@@ -34,17 +36,20 @@ class Edge:
         self.remote = False
 
     def start(self) -> None:
+        """Запускает поток кадров и клиент шины и сообщает, что слух готов."""
         self.up.start()
         self.client.start()
         self.client.ready()
         log.info("Слух на шине, поток %s", up_port())
 
     def close(self) -> None:
+        """Завершает ход и закрывает поток и клиент."""
         self._end("local")
         self.up.close()
         self.client.close()
 
     def observe(self, step) -> str | None:
+        """Приглушает воспроизведение, шлёт фразу и кадры, а закрытие хода с шины возвращает как отпуск луча."""
         try:
             if self.poll() == "release":
                 return "release"
@@ -64,6 +69,7 @@ class Edge:
         return None
 
     def poll(self) -> str | None:
+        """Если шина закрыла ход или просит остановку, завершает ход и просит отпустить луч."""
         for msg in self.client.poll():
             if msg.get("type") == "turn_close" and msg.get("src") == "link":
                 if not msg.get("turn") or msg.get("turn") == self.turn:

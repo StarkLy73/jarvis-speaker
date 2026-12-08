@@ -89,6 +89,7 @@ class OutputLevel:
         self.level = percent
 
     def duck(self, seconds: float = 0.5):
+        """Запускает плавный уход громкости выхода в ноль."""
         if not self.card:
             return
         if self.saved is None:
@@ -102,6 +103,7 @@ class OutputLevel:
                  self._span, "?" if self.saved is None else f"{self.saved:.0f}")
 
     def restore(self, seconds: float = 1.5):
+        """Запускает плавный возврат громкости выхода к сохранённой."""
         if not self.card or self.saved is None:
             self._moving = False
             return

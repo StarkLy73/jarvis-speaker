@@ -52,6 +52,7 @@ def parse_scout(value) -> float:
 
 
 def scout_from_env(default: float = 0.1) -> float:
+    """Берёт порог слабого слова из окружения или возвращает значение по умолчанию."""
     raw = os.environ.get("JARVIS_WAKE_SCOUT", "").strip()
     if not raw:
         return parse_scout(default)
@@ -193,9 +194,11 @@ class PostFilter:
         self.hold_r = np.zeros(0, np.float32)
 
     def reset(self) -> None:
+        """Собирает фильтр заново с теми же запасом и полом."""
         self.__init__(self.over, self.floor)
 
     def feed(self, beam: np.ndarray, ref: np.ndarray) -> np.ndarray:
+        """Чистит очередной кусок луча опорой и отдаёт готовые отрезки по 128 отсчётов."""
         beam = np.asarray(beam, np.float32).reshape(-1)
         ref = np.asarray(ref, np.float32).reshape(-1)
         n = len(beam)

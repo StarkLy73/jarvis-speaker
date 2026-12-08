@@ -55,6 +55,7 @@ I2C_SLAVE = 0x0703
 
 
 def boot_id() -> str:
+    """Читает первые 8 символов boot_id ядра или возвращает noboot00."""
     try:
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()[:8]
     except OSError:
@@ -99,15 +100,18 @@ class I2CDevice:
             raise
 
     def write(self, data: bytes):
+        """Записывает байты в открытое устройство на шине I2C."""
         os.write(self.fd, bytes(data))
 
     def read(self, n: int) -> bytes:
+        """Читает ровно n байт с устройства I2C."""
         b = os.read(self.fd, n)
         if len(b) != n:
             raise OSError(f"прочитано {len(b)} из {n} байт")
         return b
 
     def close(self):
+        """Закрывает дескриптор устройства I2C."""
         try:
             os.close(self.fd)
         except OSError:
@@ -117,6 +121,7 @@ class I2CDevice:
 # ====================================================================== датчики
 
 class Sensor:
+    """Общая оболочка датчика: устройство, ошибки и описание для панели."""
     name = "?"
     gives = ()                       # какие величины даёт
 
@@ -127,23 +132,29 @@ class Sensor:
 
     @property
     def addr(self) -> str:
+        """Возвращает адрес устройства строкой 0xNN или sim."""
         return f"0x{self.dev.addr:02x}" if self.dev is not None else "sim"
 
     def read(self) -> dict:
+        """В этом классе опрос не реализован и поднимает NotImplementedError."""
         raise NotImplementedError
 
     def close(self):
+        """Закрывает устройство на шине, если оно открыто."""
         if self.dev is not None:
             self.dev.close()
 
     def describe(self) -> dict:
+        """Возвращает адрес, список величин, признак ошибок и поле extra."""
         return {"addr": self.addr, "gives": list(self.gives), "ok": self.fails < 3, **self.extra}
 
 
 class SHT40(Sensor):
+    """Датчик SHT40: отдаёт температуру и влажность."""
     name, gives = "sht40", ("t", "rh")
 
     def start(self):
+        """Делает мягкий сброс SHT40 и читает серийный номер."""
         self.dev.write(b"\x94")              # мягкий сброс
         time.sleep(0.002)
         self.dev.write(b"\x89")              # серийный номер
@@ -152,6 +163,7 @@ class SHT40(Sensor):
         self.extra = {"serial": f"{(w[0] << 16) | w[1]:08x}"}
 
     def read(self) -> dict:
+        """Запускает замер высокой точности и возвращает температуру и влажность."""
         self.dev.write(b"\xFD")              # высокая точность, ~8,3 мс
         time.sleep(0.012)
         t_raw, rh_raw = words(self.dev.read(6))
@@ -177,13 +189,16 @@ class SCD4x(Sensor):
         return words(self.dev.read(3 * n_words))
 
     def stop_periodic(self):
+        """Останавливает периодические замеры SCD4x."""
         self._cmd(0x3F86, wait=0.5)
 
     def start_periodic(self):
+        """Запускает периодические замеры SCD4x."""
         self._cmd(0x21B1)
         self._started = time.monotonic()
 
     def start(self, asc=None):
+        """Читает серийный номер, ставит автокалибровку и включает периодический замер."""
         self._last = None
         self._last_at = 0.0
         self._started = time.monotonic()
@@ -199,6 +214,7 @@ class SCD4x(Sensor):
         self.start_periodic()
 
     def read(self) -> dict:
+        """Возвращает свежий замер CO2, температуры и влажности или пустой словарь."""
         ready = self._get(0xE4B8, 1)[0] & 0x07FF
         if ready:
             co2, t_raw, rh_raw = self._get(0xEC05, 3)
@@ -218,6 +234,7 @@ class SCD4x(Sensor):
             self._cmd(0xE000, hpa)
 
     def set_asc(self, on: bool):
+        """Записывает флаг автокалибровки в датчик и в его EEPROM."""
         self.stop_periodic()
         try:
             self._cmd(0x2416, 1 if on else 0)
@@ -250,6 +267,7 @@ class BMP280(Sensor):
         return self.dev.read(n)
 
     def start(self):
+        """Проверяет чип, читает калибровку и включает непрерывное измерение."""
         chip = self._rd(0xD0, 1)[0]
         if chip not in (0x56, 0x57, 0x58, 0x60):
             raise OSError(f"неизвестный чип 0x{chip:02x}")
@@ -263,6 +281,7 @@ class BMP280(Sensor):
         time.sleep(0.05)
 
     def read(self) -> dict:
+        """Читает АЦП и возвращает давление в килопаскалях."""
         d = self._rd(0xF7, 6)
         adc_p = (d[0] << 12) | (d[1] << 4) | (d[2] >> 4)
         adc_t = (d[3] << 12) | (d[4] << 4) | (d[5] >> 4)
@@ -335,6 +354,7 @@ class SimSensor(Sensor):
         self._at = time.monotonic()
 
     def read(self) -> dict:
+        """Считает следующий имитированный замер и ограничивает его пределами модели."""
         now = time.monotonic()
         dt = min(600.0, max(0.1, now - self._at))
         self._at = now
@@ -383,6 +403,7 @@ class Outbox:
 
     @property
     def path(self) -> Path:
+        """Возвращает путь к файлу очереди queue.jsonl."""
         return self.dir / "queue.jsonl"
 
     def _load(self):
@@ -413,6 +434,7 @@ class Outbox:
             self._compact()
 
     def add(self, values: dict, ts: float, mono: float, boot: str) -> list:
+        """Нумерует замер, кладёт его в память и дописывает строку в файл очереди."""
         with self._lock:
             self.seq += 1
             row = [self.seq, round(ts, 1), round(mono, 1), boot] + [values.get(k) for k in PARAMS]
@@ -431,6 +453,7 @@ class Outbox:
             return row
 
     def pending(self, limit: int) -> list:
+        """Возвращает не больше limit самых старых неподтверждённых замеров."""
         with self._lock:
             return [r for _, r in zip(range(limit), self.items)]
 
@@ -477,6 +500,7 @@ class Outbox:
 # ====================================================================== настройки
 
 def clean_calib(c) -> dict:
+    """Приводит смещения температуры, влажности, давления и CO2 к допустимым пределам."""
     out = {}
     for k in PARAMS:
         try:
@@ -489,6 +513,7 @@ def clean_calib(c) -> dict:
 
 
 def apply_calib(values: dict, calib: dict) -> dict:
+    """Прибавляет смещения калибровки к показаниям и округляет их."""
     out = {}
     for k, v in values.items():
         if v is None:
@@ -586,11 +611,13 @@ class Station(threading.Thread):
         return self.describe()
 
     def request_frc(self, ppm: int):
+        """Ставит в очередь потока принудительную калибровку CO2 на заданные ppm."""
         self._jobs.put(("frc", int(ppm)))
 
     # ---------- описание ----------
 
     def describe(self) -> dict:
+        """Собирает словарь датчиков, калибровки, очереди и последней ошибки."""
         return {"enabled": self.enabled, "bus": self.bus, "stub": list(self.stub),
                 "sensors": {s.name: s.describe() for s in self.sensors},
                 "calib": dict(self.calib), "interval_s": self.interval_s,
@@ -601,9 +628,11 @@ class Station(threading.Thread):
     # ---------- поток ----------
 
     def stop(self):
+        """Просит поток опроса датчиков остановиться."""
         self._halt.set()
 
     def run(self):
+        """Ищет датчики, опрашивает их и кладёт усреднённые замеры в очередь."""
         if not self.enabled:
             log.info("Метеостанция выключена ([meteo] enabled = false)")
             return
@@ -789,17 +818,20 @@ class Sender:
         self._lock = threading.Lock()
 
     def link_down(self):
+        """Забывает готовность сервера и сбрасывает пакет, который ждал подтверждения."""
         with self._lock:
             self.server_ok = False
             self._inflight = None
 
     def server_ready(self):
+        """Отмечает, что сервер принимает замеры, и сразу пытается отправить очередь."""
         with self._lock:
             self.server_ok = True
             self._inflight = None
         self.flush()
 
     def flush(self):
+        """Шлёт пачку неподтверждённых замеров, если сервер готов и нет свежего пакета без ответа."""
         with self._lock:
             if not self.server_ok:
                 return False
@@ -816,6 +848,7 @@ class Sender:
             return ok
 
     def on_ack(self, m: dict):
+        """Снимает с очереди замеры до номера upto и шлёт следующую пачку."""
         try:
             upto = int(m.get("upto"))
         except (TypeError, ValueError):

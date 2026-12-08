@@ -59,6 +59,7 @@ def sector(n: int, azimuth: float, color: tuple[int, int, int]) -> list[tuple[in
     delta = (frac - center + n / 2.0) % n - n / 2.0
 
     def mix(level: float) -> tuple[int, int, int]:
+        """Умножает цвет на долю яркости и оставляет каждый канал в пределах 0…255."""
         return tuple(max(0, min(255, int(round(c * level)))) for c in color)
 
     px = [blank] * n
@@ -77,6 +78,7 @@ def sector(n: int, azimuth: float, color: tuple[int, int, int]) -> list[tuple[in
 
 
 def listen_pixels(n: int = COUNT) -> list[tuple[int, int, int]]:
+    """Белый кадр на всё кольцо."""
     return [WHITE] * int(n)
 
 
@@ -192,6 +194,7 @@ class DebugRing:
             log.info("Светодиоды недоступны (%s) — индикация только в журнале", e)
 
     def close(self):
+        """Гасит кольцо, закрывает шину и снимает захват."""
         if not self.enabled:
             return
         self._write([(0, 0, 0)] * self.count, 1)
@@ -213,6 +216,7 @@ class DebugRing:
             self._lock_fd = None
 
     def show_listen(self):
+        """Зажигает белое кольцо слушания и повторно тот же кадр не шлёт."""
         if self.mode == "listen":
             return
         self.mode = "listen"
@@ -220,11 +224,13 @@ class DebugRing:
         self._write(listen_pixels(self.count), LISTEN_BRIGHT)
 
     def show_wake(self, angles, energies):
+        """Красит лучи слова: сильный зелёным, слабый красным."""
         self.mode = "wake"
         self._wake_px = wake_pixels(angles, energies, self.count)
         self._write(self._wake_px, WAKE_BRIGHT)
 
     def show_track(self, azimuth: float):
+        """Зажигает зелёный сектор направления, за которым следим."""
         self.mode = "track"
         self._write(track_pixels(azimuth, self.count), TRACK_BRIGHT)
 

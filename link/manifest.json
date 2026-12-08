@@ -1,6 +1,0 @@
-{
-  "name": "link",
-  "version": "0.3.0",
-  "provides": ["link/1"],
-  "requires": ["bus/1", "hearing/1", "playback/1"]
-}

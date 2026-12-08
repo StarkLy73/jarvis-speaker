@@ -15,10 +15,12 @@ log = logging.getLogger("kodi")
 
 
 class KodiError(Exception):
+    """Ошибка связи с Kodi или его JSON-RPC-ответа."""
     pass
 
 
 class KodiRPC:
+    """Держит сокет JSON-RPC Kodi и выполняет вызовы с ожиданием ответа."""
     def __init__(self, host="127.0.0.1", port=9090, on_notify=None, on_close=None):
         self.host, self.port = host, port
         self.on_notify = on_notify            # (method, params) — в потоке чтения
@@ -31,9 +33,11 @@ class KodiRPC:
 
     @property
     def connected(self) -> bool:
+        """Возвращает, открыт ли сокет к Kodi."""
         return self._sock is not None
 
     def connect(self, timeout: float = 1.5) -> bool:
+        """Открывает TCP к Kodi и запускает поток чтения ответов."""
         if self._sock is not None:
             return True
         try:
@@ -46,6 +50,7 @@ class KodiRPC:
         return True
 
     def close(self):
+        """Закрывает сокет и будит вызовы, которые ещё ждут ответ."""
         s = self._sock
         if s is not None:
             try:

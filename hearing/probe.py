@@ -44,6 +44,8 @@ def _wav_header(rate: int = 16000) -> bytes:
 
 
 class Probe:
+    """Поднимает страницу отладки и раздаёт с неё график и три звуковые дорожки."""
+
     def __init__(self, port: int = PORT):
         self.port = int(port)
         self.url = ""
@@ -52,9 +54,12 @@ class Probe:
         self._server: ThreadingHTTPServer | None = None
 
     def start(self) -> str:
+        """Запускает раздачу страницы и возвращает её адрес, а если порт занят — пустую строку."""
         probe = self
 
         class Handler(_Handler):
+            """Обработчик запросов, привязанный к этому прослушиванию."""
+
             owner = probe
 
         try:
@@ -69,6 +74,7 @@ class Probe:
         return self.url
 
     def close(self) -> None:
+        """Останавливает раздачу и закрывает открытые дорожки."""
         server, self._server = self._server, None
         if server is not None:
             threading.Thread(target=server.shutdown, daemon=True).start()
@@ -79,6 +85,7 @@ class Probe:
                 queues.clear()
 
     def push(self, kind: str, pcm: bytes) -> None:
+        """Отдаёт кусок звука тем, кто сейчас слушает эту дорожку."""
         if not pcm:
             return
         with self._lock:
@@ -109,9 +116,11 @@ class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
     def log_message(self, fmt, *args):
+        """Пишет строку запроса в отладочный журнал."""
         log.debug("%s %s", self.address_string(), fmt % args)
 
     def do_GET(self) -> None:
+        """Отдаёт страницу, числа графика или дорожку, на неизвестный путь отвечает отказом."""
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
             self._text(200, _PAGE.encode("utf-8"), "text/html; charset=utf-8")

@@ -145,6 +145,7 @@ class _Mic:
                 time.sleep(0.2)
 
     def close(self):
+        """Останавливает захват и дожидается потока чтения."""
         self._stop.set()
         proc = self._proc
         if proc is not None and proc.poll() is None:
@@ -166,6 +167,7 @@ def _pin(spec: str) -> None:
 
 
 def main(argv=None):
+    """Читает микрофон платы, проводит кадры через слух и по флагам пишет фразы или отдаёт их колонке."""
     p = argparse.ArgumentParser(description="Слух колонки на решётке AC108")
     p.add_argument("--config", default=None, help="speaker.toml колонки; без флага ищется сам")
     p.add_argument("--device", default=None)

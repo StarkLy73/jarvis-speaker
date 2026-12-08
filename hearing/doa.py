@@ -21,6 +21,7 @@ SHARP_COH = 0.55
 
 
 def analysis_block(rate: int) -> int:
+    """Длина блока разбора: 4096 отсчётов от 32 кГц и 2048 ниже."""
     return 4096 if int(rate) >= 32000 else 2048
 
 
@@ -247,6 +248,7 @@ def external_energy(clean: np.ndarray, raw, ref, angles: np.ndarray, rate: int, 
 
 
 def band_energy(y: np.ndarray, rate: int, lo: float = 300.0, hi: float = 3500.0) -> float:
+    """Суммирует энергию спектра в заданной полосе частот."""
     y = np.asarray(y, np.float64).reshape(-1)
     if len(y) < 8:
         return 0.0

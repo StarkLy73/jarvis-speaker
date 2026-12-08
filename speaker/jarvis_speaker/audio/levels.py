@@ -104,6 +104,7 @@ class NoiseMeter:
         self.paused = None                 # callable -> True, когда колонка сама звучит
 
     def add(self, frame: bytes) -> float:
+        """Посчитать уровень кадра и, когда колонка молчит, учесть его в фоне."""
         d = frame_db(frame)
         self.level_db = d
         self.peak_db = max(self.peak_db, d)
@@ -117,6 +118,7 @@ class NoiseMeter:
         return d
 
     def take_peak(self) -> float:
+        """Вернуть максимум с прошлого чтения и сбросить его."""
         p, self.peak_db = self.peak_db, SILENCE_DB
         return p
 
@@ -155,6 +157,7 @@ def read_wav_16k_mono(path_or_file) -> bytes:
 
 
 def write_wav(path, pcm: bytes, rate=16000) -> None:
+    """Записать моно PCM 16 бит в WAV с заданной частотой."""
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
@@ -163,4 +166,5 @@ def write_wav(path, pcm: bytes, rate=16000) -> None:
 
 
 def stamp() -> str:
+    """Текущие дата и время строкой ГГГГММДД-ЧЧММСС."""
     return time.strftime("%Y%m%d-%H%M%S")

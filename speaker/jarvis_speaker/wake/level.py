@@ -13,11 +13,14 @@ QUIET_DB = -60.0
 
 
 class WakeNorm:
+    """Пока играет опора, подтягивать кадр детектора к −20 дБ, не больше чем на 18 и не из тишины."""
+
     def __init__(self):
         self.level = -80.0
         self.gain_db = 0.0
 
     def apply(self, frame: bytes, playing: bool) -> bytes:
+        """Сгладить уровень кадра и усилить его, только если опора играет и это не тишина."""
         rms = frame_db(frame)
         if rms > self.level:
             self.level = 0.45 * self.level + 0.55 * rms

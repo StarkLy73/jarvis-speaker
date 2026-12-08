@@ -33,11 +33,13 @@ MONTHS = ("января", "февраля", "марта", "апреля", "ма�
 
 
 def ru_date(t=None) -> str:
+    """Собирает русскую дату: день недели, число и месяц."""
     lt = time.localtime(t)
     return f"{DAYS[lt.tm_wday]}, {lt.tm_mday} {MONTHS[lt.tm_mon - 1]}"
 
 
 def captions(folder) -> dict:
+    """Читает подписи файлов из index.json в папке."""
     try:
         with open(os.path.join(folder, "index.json"), encoding="utf-8") as f:
             data = json.load(f)
@@ -69,6 +71,7 @@ def collect(folders) -> list:
 
 
 def read_info() -> dict:
+    """Читает словарь погоды и климата из info.json."""
     try:
         with open(os.path.join(TV_DIR, "info.json"), encoding="utf-8") as f:
             d = json.load(f)
@@ -91,15 +94,21 @@ def info_line(d: dict, now=None) -> str:
 
 
 class Saver(xbmcgui.WindowXMLDialog):
+    """Окно заставки с пейзажами, часами и строкой погоды."""
+
     class Exit(xbmc.Monitor):
+        """Вызывает остановку, когда Kodi выключает заставку."""
+
         def __init__(self, cb):
             super().__init__()
             self.cb = cb
 
         def onScreensaverDeactivated(self):
+            """Вызывает переданный обработчик выключения заставки."""
             self.cb()
 
     def onInit(self):
+        """Ставит первый слот картинки и запускает цикл заставки."""
         self.stopped = threading.Event()
         self.exit_mon = self.Exit(self.stop)
         self.slot = "a"
@@ -107,11 +116,13 @@ class Saver(xbmcgui.WindowXMLDialog):
         threading.Thread(target=self.loop, daemon=True).start()
 
     def stop(self):
+        """Помечает остановку и закрывает окно заставки."""
         if not self.stopped.is_set():
             self.stopped.set()
             self.close()
 
     def onAction(self, action):
+        """Останавливает заставку по любому действию пульта."""
         self.stop()
 
     def _clock(self):
@@ -128,6 +139,7 @@ class Saver(xbmcgui.WindowXMLDialog):
         self.setProperty("music", "1" if on else "")
 
     def loop(self):
+        """Обновляет часы, музыку и погоду и сменяет пейзажи по таймеру."""
         images = []
         next_at, info_at, scan_at = 0.0, 0.0, 0.0
         first = True

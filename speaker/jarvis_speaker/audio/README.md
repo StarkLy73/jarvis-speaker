@@ -38,16 +38,4 @@
 
 ## Как работать отдельно
 
-```bash
-python tests/test_volume.py
-python tests/test_mic.py
-python tests/test_agc.py
-python tests/test_fade.py
-python tests/test_hwvolume.py
-```
-
-На Windows без `arecord`/`aplay` многие тесты используют simulate/fake.
-
-## Тесты
-
-`test_volume`, `test_mic`, `test_agc`, `test_fade`, `test_hwvolume`, частично `test_debug`.
+На колонке громкость и микрофон: `jarvis-speaker volume`, `jarvis-speaker doctor`. Без ALSA модуль поднимается только с `--simulate`.

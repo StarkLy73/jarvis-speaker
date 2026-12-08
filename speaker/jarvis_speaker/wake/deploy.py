@@ -32,18 +32,23 @@ OVERRIDE = ("models", "threshold", "thresholds", "volume_db")
 
 
 class DeployError(Exception):
+    """Ошибка имени, куска, суммы или состава при установке набора моделей."""
+
     pass
 
 
 def wake_dir(state_dir) -> Path:
+    """Каталог wake внутри каталога состояния."""
     return Path(state_dir) / "wake"
 
 
 def active_dir(state_dir) -> Path:
+    """Каталог активного набора моделей."""
     return wake_dir(state_dir) / "active"
 
 
 def read_active(state_dir) -> dict | None:
+    """Прочитать active.json словарём либо вернуть None, если файла нет или он не словарь."""
     if state_dir is None:
         return None
     p = active_dir(state_dir) / "active.json"
@@ -84,6 +89,7 @@ class Receiver:
         self._parts: dict[str, dict] = {}
 
     def on_file(self, m: dict):
+        """Принять кусок файла и записать его в incoming, когда собраны все куски и сошлась сумма."""
         name = str(m.get("name", ""))
         if not NAME_RE.match(name):
             raise DeployError(f"недопустимое имя файла {name!r}")

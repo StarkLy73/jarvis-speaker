@@ -32,14 +32,17 @@ MIN_STEP = 0.001
 
 
 def clamp01(v) -> float:
+    """Ограничить число диапазоном от 0 до 1."""
     return min(1.0, max(0.0, float(v)))
 
 
 def curve(v: float) -> float:
+    """Множитель кривой громкости: квадрат значения."""
     return v * v
 
 
 def db_to_mul(db: float) -> float:
+    """Перевести децибелы в линейный множитель."""
     return 10 ** (db / 20)
 
 
@@ -49,6 +52,8 @@ def target_db(v: float) -> float:
 
 
 class Volume:
+    """Громкость колонки 0..1: файл, подписчики, регулятор и программный множитель."""
+
     def __init__(self, path=None, default=0.5):
         self.path = path
         self._lock = threading.Lock()
@@ -142,6 +147,7 @@ class Volume:
         self._listeners.append(fn)
 
     def set(self, v, source="local") -> float:
+        """Записать громкость 0..1 и, если она изменилась, сохранить её и вызвать подписчиков."""
         v = round(clamp01(v), 3)
         with self._lock:
             changed = abs(v - self.value) >= MIN_STEP
@@ -167,6 +173,7 @@ class Volume:
         return (20 * math.log10(g) if g > 0 else -math.inf) + hw
 
     def step(self, delta, source="local") -> float:
+        """Сдвинуть текущую громкость на delta и вернуть новое значение."""
         return self.set(self.value + delta, source)
 
     def gain(self, extra_db: float = 0.0) -> float:

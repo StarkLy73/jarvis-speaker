@@ -25,11 +25,13 @@ STATES = (
 
 
 def dumps(t: str, **fields) -> str:
+    """Собирает компактное JSON-сообщение с полем t."""
     return json.dumps({"t": t, **fields}, ensure_ascii=False,
                       separators=(",", ":"))
 
 
 def loads(raw) -> dict:
+    """Разбирает сообщение и отклоняет его, если в нём нет поля t."""
     msg = json.loads(raw)
     if not isinstance(msg, dict) or "t" not in msg:
         raise ValueError("не JSON-сообщение протокола")

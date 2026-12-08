@@ -14,6 +14,8 @@ HOLD_S = 0.4
 
 
 class SpeakerRef:
+    """Читает файл опоры и отдаёт кадры, пока колонка звучит или только что замолчала."""
+
     def __init__(self, path: str):
         self.path = path
         self.fd = None
@@ -42,6 +44,7 @@ class SpeakerRef:
         return self._hold(n)
 
     def close(self) -> None:
+        """Закрывает файл опоры, если он был открыт."""
         if self.fd is not None:
             try:
                 os.close(self.fd)

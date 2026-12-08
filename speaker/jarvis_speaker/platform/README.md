@@ -24,8 +24,4 @@
 
 ## Как работать отдельно
 
-Новый профиль: файл в `../config/boards/<name>.toml` и имя в `[board]`. Без Pi используйте `--simulate` (профиль `generic`).
-
-## Тесты
-
-- `tests/test_fade.py` (`parse_hw_params`, `output_caps`)
+Новый профиль: файл в `../config/boards/<name>.toml` и имя в `[board]`. Без Pi используйте `--simulate` (профиль `generic`). `output_caps` и `parse_hw_params` разбирают ответ `aplay`.

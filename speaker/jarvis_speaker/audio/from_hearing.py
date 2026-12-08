@@ -24,6 +24,7 @@ REF = os.environ.get("JARVIS_REF", "/run/jarvis/ref.fifo")
 
 
 def pack_msg(msg: dict) -> bytes:
+    """Упаковать сообщение: четыре байта длины и JSON в UTF-8."""
     raw = json.dumps(msg, ensure_ascii=False).encode("utf-8")
     return len(raw).to_bytes(4, "big") + raw
 
@@ -55,9 +56,11 @@ class Beam:
         self.azimuth = None
 
     def hold_current(self):
+        """Удержать луч, если азимут уже известен."""
         self.locked = self.azimuth is not None
 
     def release(self):
+        """Снять луч и забыть азимут."""
         self.locked = False
         self.azimuth = None
 
@@ -82,21 +85,27 @@ class HearingMic:
         self._pre = collections.deque(maxlen=max(1, 4000 // chunk_ms))
 
     def preroll(self):
+        """Вернуть накопленные кадры предыстории."""
         return list(self._pre)
 
     def inject(self, pcm: bytes) -> float:
+        """Подстановку записи не выполняет и возвращает 0."""
         return 0.0
 
     def injecting(self) -> bool:
+        """Всегда ложь: запись вместо микрофона не идёт."""
         return False
 
     def start(self):
+        """Ничего не делает: своего захвата нет."""
         pass
 
     def stop(self):
+        """Ничего не делает: своего захвата нет."""
         pass
 
     def remember(self, frame: bytes):
+        """Отдать кадр измерителю уровня, предыстории и отводам."""
         self.meter.add(frame)
         self._pre.append(frame)
         for tap in self.taps:
@@ -107,6 +116,7 @@ class HearingMic:
 
 
 def pcm_chunks(pcm: bytes, size: int) -> tuple[list[bytes], bytes]:
+    """Разрезать PCM на куски size и вернуть хвост короче куска."""
     if size <= 0:
         return [], pcm
     out = []
@@ -130,9 +140,11 @@ class HearingIn(threading.Thread):
         self._io = threading.Lock()
 
     def stop(self):
+        """Попросить поток приёма остановиться."""
         self._stop.set()
 
     def run(self):
+        """Держать сессию сокета слуха, пока поток не остановят, и повторять после ошибки."""
         while not self._stop.is_set():
             try:
                 self._session()

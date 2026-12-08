@@ -23,6 +23,8 @@ HOLD_S = 0.008
 
 
 class RefAlign:
+    """Находит, насколько динамик запаздывает, и сдвигает опору на эту задержку."""
+
     def __init__(self, rate: int = 16000):
         self.rate = int(rate)
         self.lmin = int(self.rate * LMIN_S)
@@ -46,6 +48,7 @@ class RefAlign:
         self._md = np.zeros((0, 1), np.float32)
 
     def reset(self) -> None:
+        """Забывает найденную задержку и очищает накопленные опору и микрофон."""
         self.lag = None
         self.delay = 0
         self.mic_delay = 0
@@ -99,6 +102,7 @@ class RefAlign:
         return out[:, 0] if flat else out
 
     def feed(self, ref: np.ndarray, mic: np.ndarray, freeze: bool = False) -> tuple[np.ndarray, bool]:
+        """Дописывает опору и микрофон, при необходимости меняет задержку и возвращает сдвинутую опору."""
         ref = np.asarray(ref, np.float32).reshape(-1)
         mic = np.asarray(mic, np.float32).reshape(-1)
         n = len(ref)

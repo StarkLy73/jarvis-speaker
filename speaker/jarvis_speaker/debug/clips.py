@@ -20,6 +20,7 @@ MODES = ("off", "detections", "all")
 
 
 class ClipStore:
+    """Держит последние кадры микрофона и пишет из них отладочные wav."""
     def __init__(self, directory: Path, mode="detections", keep=100,
                  ring_s=12.0, event_s=3.0, frame_s=0.04, on_saved=None):
         self.on_saved = on_saved
@@ -32,21 +33,25 @@ class ClipStore:
 
     # вызывается из потока микрофона на каждый кадр
     def add_frame(self, frame: bytes) -> None:
+        """Кладёт кадр в кольцевой буфер."""
         self._ring.append(frame)
 
     def last(self, seconds: float) -> bytes:
+        """Склеивает хвост буфера за указанное число секунд при кадре 40 мс."""
         n = int(seconds / 0.04)
         frames = list(self._ring)[-n:]
         return b"".join(frames)
 
     # события детектора: ("fire" | "near", {"word", "score", "threshold"})
     def on_event(self, kind: str, data: dict) -> None:
+        """По режиму записи сохраняет клип срабатывания или почти-срабатывания."""
         if kind == "fire" and self.mode in ("detections", "all"):
             self.save(f"fire_{data['word']}_{data['score']:.2f}", self.event_frames * 0.04)
         elif kind == "near" and self.mode == "all":
             self.save(f"near_{data['word']}_{data['score']:.2f}", self.event_frames * 0.04)
 
     def save(self, label: str, seconds: float) -> str | None:
+        """Пишет wav из буфера и удаляет старые файлы сверх лимита."""
         pcm = self.last(seconds)
         if not pcm:
             return None
@@ -78,6 +83,7 @@ class ClipStore:
                 pass
 
     def list(self) -> list[dict]:
+        """Возвращает имена и размеры wav в папке, сначала новые."""
         try:
             files = sorted(self.dir.glob("*.wav"), reverse=True)
         except OSError:

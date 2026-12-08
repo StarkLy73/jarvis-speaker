@@ -42,6 +42,7 @@ class LinearPhaseDecimator:
         self.phase = 0
 
     def feed(self, x: np.ndarray) -> np.ndarray:
+        """Пропустить кусок через общий ФНЧ и оставить каждый factor-й отсчёт."""
         x = np.asarray(x, np.float32)
         single = x.ndim == 1
         if single:
@@ -77,6 +78,7 @@ class LinearPhaseUpsampler:
         self.dec = LinearPhaseDecimator(factor=factor)
 
     def feed(self, x: np.ndarray) -> np.ndarray:
+        """Вставить нули между отсчётами и пропустить моно через ФНЧ дециматора."""
         x = np.asarray(x, np.float32).reshape(-1)
         if self.factor == 1 or len(x) == 0:
             return x

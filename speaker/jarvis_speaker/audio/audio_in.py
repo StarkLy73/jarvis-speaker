@@ -17,6 +17,8 @@ log = logging.getLogger("audio_in")
 
 
 class AudioIn(threading.Thread):
+    """Поток захвата: arecord или тишина, усиление, эхо и отдача кадра в on_frame."""
+
     def __init__(self, device, rate, chunk_ms, preroll_ms, on_frame,
                  simulate=False, gain_db=0.0, channels=1, mix="mean", array_cfg=None):
         super().__init__(daemon=True)
@@ -96,6 +98,7 @@ class AudioIn(threading.Thread):
             return c0, c1
 
     def injecting(self) -> bool:
+        """В очереди ещё есть подставленная запись."""
         return bool(self._inject)
 
     def _front(self):
@@ -155,6 +158,7 @@ class AudioIn(threading.Thread):
             log.exception("ошибка в обработчике кадра")
 
     def run(self):
+        """Читать микрофон кадрами и отдавать их дальше, пока поток не остановят."""
         if self.simulate:
             silence = bytes(self.frame_bytes)
             nxt = time.monotonic()
@@ -217,6 +221,7 @@ class AudioIn(threading.Thread):
                 self._halt.wait(1)
 
     def stop(self):
+        """Остановить поток и завершить arecord, если он запущен."""
         self._halt.set()
         if self._proc:
             try:

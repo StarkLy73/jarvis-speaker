@@ -22,13 +22,4 @@
 
 ## Как работать отдельно
 
-```bash
-python tests/test_meteo.py
-# на Pi: jarvis-speaker meteo
-```
-
-Реальный I2C только на Linux (`fcntl` + `/dev/i2c-*`). На Windows модуль импортируется; `I2CDevice` недоступен — юнит-тесты с FakeDev ок.
-
-## Тесты
-
-- `tests/test_meteo.py`
+На колонке: `jarvis-speaker meteo`. Реальный I2C только на Linux (`fcntl` + `/dev/i2c-*`). На Windows модуль импортируется, устройство шины недоступно.

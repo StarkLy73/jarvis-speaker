@@ -12,6 +12,7 @@ POST_MS = 200
 
 
 def shift_samples(ms: float, rate: int = OUT_RATE) -> int:
+    """Переводит миллисекунды сдвига в число отсчётов."""
     return int(round(float(ms) * int(rate) / 1000.0))
 
 

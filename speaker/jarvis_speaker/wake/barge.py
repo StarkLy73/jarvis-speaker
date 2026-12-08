@@ -33,21 +33,26 @@ DEFAULTS = {"enabled": True, "margin_db": 9.0, "min_db": -26.0, "over_floor_db":
 
 
 class BargeDetector:
+    """Перебивание по громкости: микрофон выше ожидаемого эха и фона комнаты."""
+
     def __init__(self, cfg: dict = None, frame_ms: int = 40):
         self.cfg = dict(DEFAULTS, **(cfg or {}))
         self.frame_ms = frame_ms
         self.reset()
 
     def configure(self, d: dict):
+        """Перезаписать известные поля настроек значениями из словаря."""
         for k, v in (d or {}).items():
             if k in DEFAULTS and v is not None:
                 self.cfg[k] = type(DEFAULTS[k])(v)
 
     @property
     def enabled(self) -> bool:
+        """Включено ли перебивание в текущих настройках."""
         return bool(self.cfg.get("enabled", True))
 
     def reset(self):
+        """Обнулить оценку эха, отсчёт времени и историю кадров."""
         self.t0 = None
         self._n = 0
         self.g = None                     # связь динамик→микрофон, дБ

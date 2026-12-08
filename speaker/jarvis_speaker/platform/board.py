@@ -11,6 +11,7 @@ BOARDS_DIR = Path(__file__).resolve().parent.parent / "config" / "boards"
 
 
 def detect_model() -> str:
+    """Читает модель платы из /proc/device-tree/model или возвращает пустую строку."""
     try:
         return Path("/proc/device-tree/model").read_text().strip("\x00\n ")
     except OSError:
@@ -18,6 +19,7 @@ def detect_model() -> str:
 
 
 def select_profile(cfg: dict) -> tuple[str, dict]:
+    """Загружает toml профиля платы: при auto на Raspberry Pi выбирает rpi4."""
     name = cfg["board"]["profile"]
     if name == "auto":
         name = "rpi4" if "Raspberry Pi" in detect_model() else "generic"
@@ -29,6 +31,7 @@ def select_profile(cfg: dict) -> tuple[str, dict]:
 
 class _GpiozeroPin:
     def __init__(self, pin: int):
+        """Открывает пин питания колец через gpiozero уже включённым."""
         from gpiozero import LED
         # Сразу «включено»: питание колец уже подала анимация загрузки
         # (bootanim.py), и выключать его даже на миг нельзя — кольцо мигнёт.
@@ -36,12 +39,15 @@ class _GpiozeroPin:
         self._led = LED(pin, initial_value=True)
 
     def on(self):
+        """Включает пин питания колец."""
         self._led.on()
 
     def off(self):
+        """Выключает пин питания колец."""
         self._led.off()
 
     def close(self):
+        """Отпускает пин gpiozero."""
         self._led.close()
 
 
@@ -67,18 +73,21 @@ class _GpiodPin:
             self._v2 = False
 
     def on(self):
+        """Ставит линию GPIO в активный уровень."""
         if self._v2:
             self._req.set_value(self._line, self._V.ACTIVE)
         else:
             self._l.set_value(1)
 
     def off(self):
+        """Ставит линию GPIO в неактивный уровень."""
         if self._v2:
             self._req.set_value(self._line, self._V.INACTIVE)
         else:
             self._l.set_value(0)
 
     def close(self):
+        """Освобождает линию GPIO и закрывает чип."""
         if self._v2:
             self._req.release()
         else:
@@ -99,6 +108,7 @@ def make_power_pin(profile: dict, cfg: dict):
 
 
 def spi_ids(profile: dict, cfg: dict) -> tuple[int, int]:
+    """Возвращает номер шины и устройства SPI из конфига светодиодов или из профиля платы."""
     spi = profile.get("spi", {})
     return (cfg["leds"].get("spi_bus", spi.get("bus", 0)),
             cfg["leds"].get("spi_device", spi.get("device", 0)))

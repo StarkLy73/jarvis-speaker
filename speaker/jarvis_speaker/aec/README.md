@@ -26,13 +26,6 @@
 
 ## Как работать отдельно
 
-```bash
-python tests/test_echo.py
-# на Pi: jarvis-speaker aec | aec calibrate | aec reset
-```
+На колонке: `jarvis-speaker aec`, `jarvis-speaker aec calibrate`, `jarvis-speaker aec reset`.
 
 Нужен `numpy`. Калибровка — только на железе с динамиком.
-
-## Тесты
-
-- `tests/test_echo.py`

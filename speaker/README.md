@@ -674,9 +674,6 @@ Raspberry Pi OS Bookworm или новее, 64-битная (Python 3.11+; 32-б
 ## Без установки (для разработки)
     cd speaker && python3 -m jarvis_speaker --server IP        # запуск из папки
     python3 -m jarvis_speaker --simulate --server 127.0.0.1    # без железа
-    python3 tests/test_status.py
-    python3 tests/test_wake.py
-    python3 tests/test_debug.py
-    python3 tests/test_volume.py
-    python3 tests/test_tv.py
+    python3 -m jarvis_speaker --doctor
     python3 -m jarvis_speaker --wake-file запись.wav        # детектор без колонки
+    python3 -m hearing.selfcheck                            # слух без платы, из корня поставки

@@ -22,6 +22,7 @@ SQUARE_XY = (
 
 
 def positions(channels: int = 4) -> np.ndarray:
+    """Координаты микрофонов квадрата, дополненные или обрезанные под число каналов."""
     pos = np.asarray(SQUARE_XY, np.float64)
     if channels > len(pos):
         pos = np.concatenate([pos, np.zeros((channels - len(pos), 2))], axis=0)

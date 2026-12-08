@@ -25,8 +25,4 @@
 
 ## Как работать отдельно
 
-Меняйте `DEFAULTS` и пример `speaker/speaker.example.toml` синхронно. Профили плат читает `platform.board` из `config/boards`.
-
-## Тесты
-
-Косвенно почти все тесты; прямых мало — правки проверяйте через `load_config` в `test_wake` / smoke.
+Меняйте `DEFAULTS` и пример `speaker/speaker.example.toml` синхронно. Профили плат читает `platform.board` из `config/boards`. На колонке действующий файл — `/etc/jarvis/speaker.toml`, его показывает `jarvis-speaker config`.

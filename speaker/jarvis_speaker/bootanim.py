@@ -47,10 +47,12 @@ DEFAULTS = {"enabled": True, "count": 12, "brightness": 12,
 
 
 def log(msg):
+    """Печатает сообщение загрузки с префиксом bootanim."""
     print("bootanim: " + msg, flush=True)
 
 
 def load_settings(path=CONFIG):
+    """Читает секцию leds из конфига и ограничивает число светодиодов и яркость."""
     s = dict(DEFAULTS)
     try:
         import tomllib
@@ -101,6 +103,8 @@ def power_on(pin):
 
 
 class Spi:
+    """Передаёт кадры кольца в устройство SPI."""
+
     def __init__(self, bus, dev, brightness):
         self.brightness = brightness
         path = f"/dev/spidev{bus}.{dev}"
@@ -117,6 +121,7 @@ class Spi:
         self.spi.max_speed_hz = 4000000
 
     def write(self, pixels):
+        """Собирает кадр APA102 и отправляет его в SPI."""
         data = [0x00] * 4
         for r, g, b in pixels:
             data += [0xE0 | self.brightness, b, g, r]
@@ -124,6 +129,7 @@ class Spi:
         self.spi.xfer2(data)
 
     def close(self):
+        """Закрывает устройство SPI."""
         self.spi.close()
 
 
@@ -133,6 +139,7 @@ class Console:
         self._last = 0.0
 
     def write(self, pixels):
+        """Печатает кольцо символами не чаще, чем раз в 0,2 секунды."""
         if time.monotonic() - self._last < 0.2:
             return
         self._last = time.monotonic()
@@ -141,6 +148,7 @@ class Console:
         print(f"\r[{line}]", end="", flush=True)
 
     def close(self):
+        """Завершает вывод кольца переводом строки."""
         print()
 
 
@@ -189,6 +197,7 @@ def run(out, n, run_dir=RUN_DIR, max_seconds=MAX_SECONDS):
 
 
 def main(argv):
+    """Настраивает сигналы и питание и крутит анимацию загрузки до передачи кольца."""
     # SIGTERM от systemd = «выйти, не гася кольцо»
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)

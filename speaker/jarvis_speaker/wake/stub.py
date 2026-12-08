@@ -16,6 +16,8 @@ log = logging.getLogger("wake.stub")
 
 
 class StubDetector(WakeWordDetector):
+    """Детектор без модели: срабатывает от Enter, файла wake или сигнала SIGUSR1."""
+
     name = "stub"
 
     def __init__(self, state_dir=None, quiet=False):
@@ -43,6 +45,7 @@ class StubDetector(WakeWordDetector):
             pass
 
     def trigger(self):
+        """Поднять флаг срабатывания."""
         self._flag.set()
 
     def _remove_file(self) -> bool:
@@ -60,10 +63,12 @@ class StubDetector(WakeWordDetector):
                 self._flag.set()
 
     def pending(self) -> bool:
+        """Проверить файл wake и сказать, поднят ли флаг срабатывания."""
         self._poll_file()
         return self._flag.is_set()
 
     def feed(self, frame: bytes) -> bool:
+        """Если флаг поднят, снять его и один раз вернуть True."""
         self._poll_file()
         if self._flag.is_set():
             self._flag.clear()
@@ -71,4 +76,5 @@ class StubDetector(WakeWordDetector):
         return False
 
     def reset(self) -> None:
+        """Снять флаг срабатывания."""
         self._flag.clear()

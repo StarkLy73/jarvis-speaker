@@ -22,6 +22,8 @@ _ROOT = Path(__file__).resolve().parent.parent
 
 @dataclass
 class Column:
+    """Настройки этой колонки: микрофон, модели, порог, кольцо и эхо."""
+
     path: str | None = None
     device: str | None = None
     card: str | None = None

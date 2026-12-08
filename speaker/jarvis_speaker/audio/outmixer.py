@@ -102,6 +102,7 @@ class HwVolume:
 
     # ------------------------------------------------------------ поиск регулятора
     def refresh(self):
+        """Найти регулятор воспроизведения и прочитать, что на нём стоит."""
         self.stage, self.switch, self._value = None, None, None
         if self.mode == "software":
             self.reason = "только программная (так задано)"
@@ -143,18 +144,22 @@ class HwVolume:
 
     @property
     def active(self) -> bool:
+        """Регулятор воспроизведения найден."""
         return self.stage is not None
 
     @property
     def min_db(self) -> float:
+        """Нижняя точка шкалы регулятора в дБ."""
         return self.stage.to_db(self.stage.min) if self.stage else 0.0
 
     @property
     def max_db(self) -> float:
+        """Верхняя точка шкалы регулятора в дБ."""
         return self.stage.to_db(self.stage.max) if self.stage else 0.0
 
     @property
     def ceiling_db(self) -> float:
+        """Потолок регулятора: заданные дБ, но не выше шкалы и не ниже минимума."""
         if not self.stage:
             return self.ceiling_cfg
         return max(self.min_db, min(self.max_db, self.ceiling_cfg))
@@ -209,9 +214,11 @@ class HwVolume:
             return sw
 
     def set_ceiling(self, db: float):
+        """Запомнить потолок регулятора в пределах от −60 до 12 дБ."""
         self.ceiling_cfg = max(-60.0, min(12.0, float(db)))
 
     def describe(self) -> dict:
+        """Карта, режим, потолок, причина отключения и текущие децибелы регулятора."""
         d = {"kind": "hw" if self.active else "sw", "card": self.card, "mode": self.mode,
              "ceiling_db": round(self.ceiling_db, 1), "reason": self.reason,
              "sw_db": None if self.sw_db == -math.inf else round(self.sw_db, 1)}

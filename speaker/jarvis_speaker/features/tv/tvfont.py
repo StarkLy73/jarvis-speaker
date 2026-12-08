@@ -33,6 +33,7 @@ LAYOUT_V = 1
 
 
 def package_fonts_dir() -> Path:
+    """Возвращает каталог шрифтов пакета speaker/install/tv/fonts."""
     return Path(__file__).resolve().parents[3] / "install" / "tv" / "fonts"
 
 
@@ -108,6 +109,7 @@ def font_chars(data: bytes) -> set:
 
 
 def system_skin():
+    """Ищет системное оформление Estuary, в котором есть addon.xml и Font.xml."""
     for d in SYSTEM_ADDONS:
         p = Path(d) / SKIN
         if (p / "addon.xml").is_file() and (p / "xml" / "Font.xml").is_file():

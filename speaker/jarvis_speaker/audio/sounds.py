@@ -36,6 +36,7 @@ TONES = {
 
 
 def duration(name: str) -> float:
+    """Суммарная длина тона name в секундах."""
     return sum(ms for _, ms in TONES[name]) / 1000.0
 
 
@@ -58,6 +59,7 @@ def synth(name: str, volume: float, rate: int = RATE) -> bytes:
 
 
 def write_wav(path: Path, pcm: bytes, rate: int = RATE) -> None:
+    """Записать моно PCM 16 бит в WAV."""
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
@@ -102,6 +104,7 @@ class SoundPlayer:
         self._q.put((name, extra_db))
 
     def pcm(self, name: str, extra_db: float = 0.0) -> bytes:
+        """Вернуть тон name, уже умноженный на текущую громкость."""
         if name not in self._pcm:
             self._pcm[name] = synth(name, TONE_LEVEL / 0.8)    # synth умножает на 0,8
         return apply_gain(self._pcm[name], self.gain_fn(extra_db))

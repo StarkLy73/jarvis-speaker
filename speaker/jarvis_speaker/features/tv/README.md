@@ -25,13 +25,4 @@
 
 ## Как работать отдельно
 
-```bash
-python tests/test_tv.py
-python tests/test_stop.py   # stop через Kodi + AudioOut
-```
-
-Без Kodi тесты используют FakeKodi.
-
-## Тесты
-
-- `tests/test_tv.py`, частично `test_stop.py`
+На колонке с Kodi оверлей и заставка ставятся из `speaker/install/tv/`. Без телевизора `TV` просто не подключается.

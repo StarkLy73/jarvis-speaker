@@ -15,6 +15,7 @@ log = logging.getLogger("link")
 
 
 class Reject(Exception):
+    """Сервер отклонил колонку при рукопожатии."""
     pass
 
 
@@ -36,6 +37,7 @@ def discover_broadcast(timeout=1.5):
 
 
 class Link(threading.Thread):
+    """Ищет сервер, держит одно WebSocket-соединение и переподключается."""
     def __init__(self, cfg, speaker_id, name, store, caps, version,
                  on_json, on_binary, on_state, apply_config):
         super().__init__(daemon=True)
@@ -53,16 +55,19 @@ class Link(threading.Thread):
     # ---------- публичное ----------
 
     def send_json(self, t: str, **fields) -> bool:
+        """Отправляет JSON, пока связь в состоянии up или pending."""
         if self.state not in ("up", "pending"):
             return False
         return self._send(proto.dumps(t, **fields))
 
     def send_binary(self, data: bytes) -> bool:
+        """Отправляет байты, только когда связь в состоянии up."""
         if self.state != "up":
             return False
         return self._send(data)
 
     def stop(self):
+        """Просит поток остановиться и закрывает WebSocket."""
         self._halt.set()
         ws = self._ws
         if ws is not None:
@@ -105,6 +110,7 @@ class Link(threading.Thread):
             yield found
 
     def run(self):
+        """В цикле ищет сервер и держит сессию, пока не попросят остановиться."""
         delay = 1.0
         cap = self.cfg["timeouts"]["reconnect_max_s"]
         while not self._halt.is_set():

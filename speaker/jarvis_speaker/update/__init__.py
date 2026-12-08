@@ -43,10 +43,12 @@ NEED = ("common/jarvis_proto.py", "speaker/jarvis_speaker/__init__.py",
 
 
 class UpdateError(Exception):
+    """Ошибка приёма, проверки или постановки обновления."""
     pass
 
 
 def version_tuple(v: str):
+    """Делит строку версии на кортеж из чисел и текстовых кусков."""
     out = []
     for p in re.split(r"[.\-+]", v):
         out.append((0, int(p)) if p.isdigit() else (1, p))
@@ -168,6 +170,7 @@ class Updater:
 
     # --- приём ----------------------------------------------------------------
     def on_file(self, m: dict):
+        """Проверяет номер куска и дописывает его байты в incoming.part."""
         with self.lock:
             part, parts = int(m.get("part", 0)), int(m.get("parts", 1))
             if not 0 <= part < parts <= 256:
@@ -197,6 +200,7 @@ class Updater:
         (self.dir / "incoming.part").unlink(missing_ok=True)
 
     def cancel(self):
+        """Удаляет недокачанный архив и сообщает серверу состояние idle."""
         with self.lock:
             self._abort()
             self._job = None

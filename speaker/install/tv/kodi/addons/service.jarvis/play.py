@@ -12,6 +12,7 @@ import xbmcplugin
 
 
 def main():
+    """Отдаёт Kodi ссылку на трек с названием, исполнителем, альбомом и обложкой."""
     handle = int(sys.argv[1])
     q = dict(parse_qsl(sys.argv[2].lstrip("?")))
     url = q.get("u", "")

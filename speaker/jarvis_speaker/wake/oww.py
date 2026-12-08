@@ -86,6 +86,7 @@ def find_model(ref: str, dirs: list[Path]) -> Path:
 
 
 def find_feature_model(name: str, dirs: list[Path]) -> Path:
+    """Найти файл признаков name в переданных каталогах моделей."""
     for d in dirs:
         if (d / name).is_file():
             return d / name
@@ -159,6 +160,7 @@ class OwwEngine:
         return self._embed(wins)
 
     def reset(self):
+        """Очистить сырой звук и мел и вернуть начальный буфер эмбеддингов."""
         np = self.np
         self._raw = np.zeros(0, dtype=np.int16)
         self._mel_buf = np.ones((76, 32), dtype=np.float32)
@@ -297,6 +299,7 @@ class OpenWakeWordDetector(WakeWordDetector):
 
     # --- порог и подписчики ---
     def add_listener(self, fn) -> None:
+        """Добавить подписчика событий детектора."""
         self._listeners.append(fn)
 
     def _emit(self, kind, data):
@@ -326,19 +329,23 @@ class OpenWakeWordDetector(WakeWordDetector):
             self.min_patience = max(1, min(6, int(min_patience)))
 
     def penalty(self) -> float:
+        """Прибавка к порогу от штрафной функции; без неё или при ошибке — 0."""
         try:
             return float(self.penalty_fn()) if self.penalty_fn else 0.0
         except Exception:
             return 0.0
 
     def threshold(self, name) -> float:
+        """Порог модели: не ниже минимума, плюс поправка фона и штраф, в пределах 0,05..0,99."""
         base = max(self.thresholds[name], self.min_threshold)
         return min(0.99, max(0.05, base + self.delta + self.penalty()))
 
     def need_steps(self) -> int:
+        """Сколько шагов подряд оценка должна держать порог."""
         return max(self.patience, self.min_patience)
 
     def model_window_samples(self) -> int:
+        """Сколько отсчётов 16 кГц видит модель с самым длинным окном эмбеддингов."""
         n = 16
         try:
             n = max(int(item[2]) for item in self.engine.models.values())
@@ -347,6 +354,7 @@ class OpenWakeWordDetector(WakeWordDetector):
         return model_window_samples(n)
 
     def score_pcm(self, pcm) -> float:
+        """Оценка конца фрагмента для последнего слова или для самой высокой модели."""
         scores = self.engine.score_clip(pcm)
         if not scores:
             return 0.0
@@ -355,17 +363,21 @@ class OpenWakeWordDetector(WakeWordDetector):
 
     # --- интерфейс WakeWordDetector ---
     def pending(self) -> bool:
+        """Ручной триггер заглушки ещё не снят."""
         return bool(self._manual and self._manual.pending())
 
     def reset(self) -> None:
+        """Попросить сброс перед следующим кадром и снять ручной триггер."""
         self._reset_req = True
         if self._manual:
             self._manual.reset()
 
     def close(self) -> None:
+        """Дописать в журнал среднее время шага, если шаги уже были."""
         self._log_timing(force=True)
 
     def feed(self, frame: bytes) -> bool:
+        """Принять кадр и вернуть True, если сработало слово или ручной триггер."""
         if self._reset_req:
             self._do_reset()
         if self._manual and self._manual.feed(frame):
@@ -492,4 +504,5 @@ class OpenWakeWordDetector(WakeWordDetector):
             self._t_sum, self._t_n = 0.0, 0
 
     def describe(self) -> str:
+        """Текущие пороги моделей одной строкой."""
         return ", ".join(f"{n}={self.threshold(n):.2f}" for n in self.words)

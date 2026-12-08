@@ -40,6 +40,8 @@ def erle_db(bank) -> float | None:
 
 
 class Trace:
+    """Копит оценки слова, подавление эха и события для страницы отладки."""
+
     def __init__(self, keep_ms: int = KEEP_MS):
         self.keep_ms = int(keep_ms)
         self.t0 = time.monotonic()
@@ -55,9 +57,11 @@ class Trace:
         return int((when - self.t0) * 1000)
 
     def ms_of(self, when: float) -> int:
+        """Миллисекунды от старта следа до этой метки."""
         return self._ms(when)
 
     def note_score(self, score: float, azimuth) -> None:
+        """Записывает оценку и азимут, а точку ближе 70 мс заменяет."""
         ms = self._ms()
         sc = round(float(score), 3)
         az = None if azimuth is None else round(float(azimuth) % 360.0, 1)
@@ -77,6 +81,7 @@ class Trace:
             self._trim(self.listen, ms)
 
     def note_erle(self, db) -> None:
+        """Пишет подавление эха в децибелах на текущей миллисекунде."""
         ms = self._ms()
         point = (ms, None if db is None else round(float(db), 2))
         with self._lock:
@@ -84,6 +89,7 @@ class Trace:
             self._trim(self.erle, ms)
 
     def event(self, **fields) -> None:
+        """Кладёт событие в кольцо и помечает его текущей миллисекундой."""
         fields["ms"] = self._ms()
         with self._lock:
             self.events.append(fields)
@@ -106,6 +112,7 @@ class Trace:
         return last
 
     def snapshot(self, live: dict) -> dict:
+        """Собирает снимок кривых; если точки замерли, окно остаётся на последней."""
         now = self._ms()
         with self._lock:
             last = self._last_ms()

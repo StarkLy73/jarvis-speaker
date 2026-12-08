@@ -52,6 +52,7 @@ def net_up() -> bool:
 
 
 class App:
+    """Собирает устройства колонки и крутит её главный цикл."""
     def __init__(self, cfg: dict, simulate=False, no_leds=False):
         self.cfg = cfg
         self.simulate = simulate
@@ -508,6 +509,7 @@ class App:
     # ================= запуск / остановка =================
 
     def run(self):
+        """Запускает устройства и опрашивает файлы-команды, пока не попросят остановиться."""
         log.info("Колонка «%s», версия %s", self.name, __version__)
         threading.Thread(target=self._net_loop, daemon=True).start()
         self.mic_ctl.start()
@@ -533,9 +535,11 @@ class App:
         self.close()
 
     def request_stop(self):
+        """Просит главный цикл завершиться."""
         self._stop.set()
 
     def close(self):
+        """Останавливает монитор, метео, телевизор, связь, микрофон, звук, детектор и кольцо."""
         log.info("Остановка")
         self.monitor.stop()
         self.meteo.stop()

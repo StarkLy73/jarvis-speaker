@@ -52,13 +52,16 @@ class StatusResolver:
         self._link_was_up = False
 
     def facts(self) -> dict:
+        """Возвращает копию текущих фактов состояния."""
         with self._lock:
             return dict(self._f)
 
     def refresh(self) -> None:
+        """Заново вычисляет состояние, не меняя факты."""
         self.update()
 
     def update(self, **facts) -> str:
+        """Записывает факты, вычисляет состояние и вызывает смену экрана и тоны."""
         with self._lock:
             self._f.update(facts)
             f = self._f

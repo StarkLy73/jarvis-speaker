@@ -42,6 +42,7 @@ except ImportError:
 
 
 def peak_db(v: float) -> float:
+    """Пик отсчёта в дБ полной шкалы; ноль даёт −100."""
     return 20 * math.log10(v / 32768.0) if v > 0 else -100.0
 
 
@@ -230,6 +231,7 @@ class AutoGain:
         self._track_med = med
 
     def stats(self) -> dict:
+        """Фон, быстрый уровень, сигнал и их разница по окну с вычетом усиления карты."""
         now = self.clock()
         with self.lock:
             pts = list(self._floor)
@@ -255,6 +257,7 @@ class AutoGain:
                 "floor_ready": span >= FLOOR_S - 0.05}
 
     def target_db(self, floor_db, cur) -> float | None:
+        """Целевая PGA по кривой фона в пределах шкалы; без кривой или PGA — None."""
         curve = self._curve
         if curve is None or floor_db is None or cur.get("pga") is None:
             return None
@@ -315,6 +318,7 @@ class AutoGain:
         return note
 
     def describe(self) -> dict:
+        """Собрать режим пика, кривую, цель, сдвиг от базы и статистику окна."""
         st = self.stats()
         cur = self.ctl.levels() or {}
         target = self.target_db(st["floor_db"], cur) if st["floor_db"] is not None else None

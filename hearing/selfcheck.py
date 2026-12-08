@@ -42,6 +42,7 @@ def _wave(azimuth: float, n: int, rate: int = 48000, amp: float = 0.25, seed: in
 
 
 def check_direction():
+    """Проверяет, что плоская волна даёт острый азимут около 20°, а шум — нет."""
     rate = 48000
     target = math.radians(20.0)
     x = _wave(target, 8192, rate)
@@ -56,10 +57,12 @@ def check_direction():
 
 
 def check_confirm():
+    """Проверяет, что три сдвига проходят низкий порог и не проходят высокий."""
     pcm = np.zeros(16000, np.int16)
     pcm[2000:] = 8000
 
     def score(chunk):
+        """Доля средней громкости куска от полной шкалы."""
         x = np.asarray(chunk, np.float32)
         if len(x) == 0:
             return 0.0
@@ -72,6 +75,7 @@ def check_confirm():
 
 
 def check_leds():
+    """Проверяет белое слушание, зелёно-красный кадр слова и зелёный сектор слежения."""
     px = listen_pixels()
     _check(all(p == (255, 255, 255) for p in px), "режим слушания — белое кольцо")
     angles = np.deg2rad(np.arange(0, 360, 45))
@@ -86,6 +90,7 @@ def check_leds():
 
 
 def check_pipeline():
+    """Проверяет, что громкий луч проходит слово, едет к 35° и не прыгает на дальний голос."""
     det = LoudWake(rms=0.02, hold_s=0.25)
     ear = Hearing(detector=det, leds=False, pause_s=30)
     rate = 48000
@@ -99,7 +104,7 @@ def check_pipeline():
         if step.phrase is not None:
             confirmed = step
             break
-    _check(confirmed is not None, "громкий луч открывает фразу без повторного прогона модели")
+    _check(confirmed is not None, "громкий луч проходит проверку сдвигов")
     err = math.degrees(angle_diff(confirmed.azimuth, math.radians(20.0)))
     _check(err < 25.0, f"после слова азимут около 20° (ошибка {err:.1f}°)")
     moved = _wave(math.radians(35.0), 8192 + hop, rate)
@@ -120,6 +125,7 @@ def check_pipeline():
 
 
 def check_aec():
+    """Проверяет, что короткое эхо в хвосте становится тише."""
     rate = 16000
     n = rate
     rng = np.random.default_rng(3)
@@ -140,6 +146,7 @@ def check_aec():
 
 
 def check_delay():
+    """Проверяет поиск задержки 200 и 400 мс и что после сдвига эхо слабеет."""
     rate = 16000
     from .delay import RefAlign
 
@@ -177,6 +184,7 @@ def check_delay():
 
 
 def check_refine():
+    """Проверяет порог, луч на 180° и что слабое слово во время музыки открывает фразу."""
     from .refine import MUSIC_DEG, _das, parse_scout, refine_second
 
     _check(abs(parse_scout("0.1") - 0.1) < 1e-9, "порог 0.1 читается")
@@ -197,12 +205,15 @@ def check_refine():
     _check(pcm is not None and len(pcm) > 1000, "уточнение отдаёт секунду слова")
 
     class Stub:
+        """Подмена детектора: первое слово слабое, повторная оценка куска равна 0,9."""
+
         def __init__(self):
             self.word = "jarvis"
             self.score = 0.0
             self.fired = False
 
         def feed(self, pcm, floor=None):
+            """Один раз сообщает слабое слово с оценкой 0,2, дальше молчит."""
             if self.fired:
                 return False
             self.fired = True
@@ -210,18 +221,23 @@ def check_refine():
             return True
 
         def peak_score(self, pcm):
+            """Возвращает оценку 0,9."""
             return 0.9
 
         def score_pcm(self, pcm):
+            """Возвращает оценку 0,9."""
             return 0.9
 
         def threshold(self, name=None):
+            """Возвращает порог 0,5."""
             return 0.5
 
         def model_window_samples(self):
+            """Возвращает длину окна 16000 отсчётов."""
             return 16000
 
         def reset(self):
+            """Ничего не меняет."""
             pass
 
     ear = Hearing(detector=Stub(), leds=False, scout=0.15)
@@ -242,6 +258,7 @@ def check_refine():
 
 
 def check_paths():
+    """Проверяет тихий тракт 48 кГц, тракт эха 16 кГц и что начатая проверка с него не срывается."""
     ear = Hearing(loud=True, leds=False)
     frame = np.zeros((960, 4), np.float32)
     ear.push(frame)
@@ -259,6 +276,7 @@ def check_paths():
 
 
 def main():
+    """Прогоняет все проверки и печатает, что самопроверка пройдена."""
     check_direction()
     check_confirm()
     check_leds()

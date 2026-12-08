@@ -133,6 +133,7 @@ class Store:
 
     # --- speaker_id: создаётся один раз и больше не меняется ---
     def speaker_id(self) -> str:
+        """Читает speaker_id из identity.json или создаёт новый и записывает его."""
         p = self.dir / "identity.json"
         try:
             return json.loads(p.read_text())["speaker_id"]
@@ -145,18 +146,21 @@ class Store:
 
     # --- токен сопряжения: права 600 ---
     def get_token(self) -> str:
+        """Читает токен сопряжения из файла или возвращает пустую строку."""
         try:
             return (self.dir / "token").read_text().strip()
         except OSError:
             return ""
 
     def set_token(self, token: str) -> None:
+        """Записывает токен сопряжения в файл с правами 600."""
         p = self.dir / "token"
         fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(token)
 
     def clear_token(self) -> None:
+        """Удаляет файл токена сопряжения."""
         try:
             (self.dir / "token").unlink()
         except OSError:
@@ -164,6 +168,7 @@ class Store:
 
     # --- последний удачный сервер ---
     def get_last(self) -> tuple[str, int] | None:
+        """Читает последний удачный адрес сервера или возвращает None."""
         try:
             d = json.loads((self.dir / "last_server.json").read_text())
             return d["host"], int(d["port"])
@@ -171,6 +176,7 @@ class Store:
             return None
 
     def set_last(self, host: str, port: int) -> None:
+        """Записывает последний удачный адрес сервера в last_server.json."""
         try:
             (self.dir / "last_server.json").write_text(
                 json.dumps({"host": host, "port": port}))
@@ -178,6 +184,7 @@ class Store:
             pass
 
     def clear_last(self) -> None:
+        """Удаляет файл последнего удачного сервера."""
         try:
             (self.dir / "last_server.json").unlink()
         except OSError:

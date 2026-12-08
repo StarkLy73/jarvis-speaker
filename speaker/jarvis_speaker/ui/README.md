@@ -17,7 +17,7 @@
 ## Публичный контракт
 
 - `Ring` / `NullRing`
-- `bootanim.boot_frame` (и для тестов handoff)
+- `bootanim.boot_frame` — кадр ранней анимации и передача кольца основной службе
 
 ## Конфиг
 
@@ -27,11 +27,4 @@
 
 ## Как работать отдельно
 
-```bash
-python tests/test_bootanim.py
-# на Pi: jarvis-speaker demo | bootanim
-```
-
-## Тесты
-
-- `tests/test_bootanim.py`
+На колонке: `jarvis-speaker demo` и `jarvis-speaker bootanim`.

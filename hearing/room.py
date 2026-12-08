@@ -78,6 +78,7 @@ def make_probe(rate: int = RATE) -> np.ndarray:
 
 
 def probe_pcm(rate: int = RATE) -> tuple[bytes, int]:
+    """Тестовый звук 16-битными отсчётами и его частота."""
     x = np.clip(np.round(make_probe(rate) * 32767.0), -32767, 32767).astype(np.int16)
     return x.tobytes(), rate
 
@@ -199,6 +200,7 @@ class Room:
         return self._load(bank, post, align)
 
     def wants_probe(self) -> bool:
+        """Всегда отвечает, что тестовый звук сейчас не нужен."""
         # Модель с тестового тона на музыке не глушила. Пока эхо учится на самой
         # песне, тон не просим и сохранённую комнату не подменяем новым тоном.
         return False
@@ -216,9 +218,11 @@ class Room:
         return self.capturing or self.redo
 
     def asked(self) -> None:
+        """Откладывает следующий запрос тестового звука на сорок секунд."""
         self._asked_until = time.monotonic() + ASK_AGAIN_S
 
     def message(self) -> dict:
+        """Один раз собирает сообщение с тестовым звуком и дальше возвращает его же."""
         if self._msg is None:
             pcm, rate = probe_pcm()
             self._msg = {
@@ -229,6 +233,7 @@ class Room:
         return self._msg
 
     def hear(self, mics: np.ndarray, ref: np.ndarray) -> None:
+        """Копит микрофоны и опору, ищет позывной и помечает тест готовым, когда он записан целиком."""
         if self.locked and not self.capturing:
             return
         if self.due:
@@ -286,6 +291,7 @@ class Room:
             log.info("Сохранённая комната почти не глушит эхо, сниму тракт ещё раз")
 
     def solve(self, bank, post, lag: int | None) -> bool:
+        """Снимает импульс комнаты с записи теста и замораживает его, если на шуме подавление достаточное."""
         self.due = False
         if lag is None or self.start is None:
             self._fail("задержка динамика так и не нашлась")

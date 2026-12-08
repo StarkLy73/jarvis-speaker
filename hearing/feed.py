@@ -24,11 +24,13 @@ def _pcm(buf) -> bytes:
 
 
 def pack(msg: dict) -> bytes:
+    """Ставит перед текстом сообщения четыре байта его длины."""
     raw = json.dumps(msg, ensure_ascii=False).encode("utf-8")
     return len(raw).to_bytes(4, "big") + raw
 
 
 def unpack(blob: bytes) -> dict:
+    """Превращает текст сообщения в словарь."""
     return json.loads(blob.decode("utf-8"))
 
 
@@ -46,6 +48,7 @@ class ColumnFeed:
         self.on_release = None
 
     def start(self) -> None:
+        """Создаёт локальное соединение и в фоне ждёт колонку."""
         folder = os.path.dirname(self.path)
         if folder:
             os.makedirs(folder, exist_ok=True)
@@ -63,6 +66,7 @@ class ColumnFeed:
         log.info("Колонка забирает фразы из %s", self.path)
 
     def close(self) -> None:
+        """Закрывает соединение и удаляет файл, через который колонка подключалась."""
         with self._lock:
             conn, self._conn = self._conn, None
         if conn is not None:
@@ -83,6 +87,7 @@ class ColumnFeed:
             pass
 
     def observe(self, step) -> None:
+        """Шлёт колонке слабое слово, срабатывание, направление, фразу и живые кадры."""
         # «Уточняю» — ещё не слово. Раньше этот кадр сразу включал колонке «слушаю»
         # и приглушал музыку, хотя детектор порог так и не перешёл.
         fresh = step.mode == "confirm" and self._prev != "confirm"
@@ -120,6 +125,7 @@ class ColumnFeed:
             self.send({"t": "pcm", "pcm": base64.b64encode(_pcm(step.live)).decode("ascii")})
 
     def note_listen(self) -> None:
+        """Если фраза ещё шла, сообщает колонке, что луч отпущен."""
         self._cue = False
         self._prev = "listen"
         if not self._busy:
@@ -128,6 +134,7 @@ class ColumnFeed:
         self.send({"t": "release"})
 
     def send(self, msg: dict) -> None:
+        """Отправляет сообщение колонке и забывает соединение, если запись не удалась."""
         blob = pack(msg)
         with self._lock:
             conn = self._conn

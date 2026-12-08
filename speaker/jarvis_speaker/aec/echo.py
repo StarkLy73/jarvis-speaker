@@ -95,6 +95,7 @@ class Downsampler:
 
     @staticmethod
     def to_mono(data: bytes, width: int, channels: int) -> "np.ndarray":
+        """Перевести кусок s16 или s32 в моно float от −1 до 1."""
         dt = "<i2" if width == 2 else "<i4"
         full = 32768.0 if width == 2 else 2147483648.0
         x = np.frombuffer(data[:len(data) - len(data) % (width * channels)], dtype=dt)
@@ -104,6 +105,7 @@ class Downsampler:
         return x
 
     def feed(self, x: "np.ndarray") -> "np.ndarray":
+        """Отфильтровать кусок и отдать новые отсчёты 16 кГц без разрыва с прошлым."""
         if not len(x):
             return np.zeros(0, np.float32)
         buf = np.concatenate([self.hist, x])
@@ -142,6 +144,7 @@ class MicClock:
         self.count = 0                # отсчётов пришло
 
     def frame(self, t_arrival: float, n: int):
+        """Учесть приход n отсчётов и подтянуть начало оси времени."""
         self.count += n
         cand = t_arrival - self.count / RATE
         if self.base is None or cand < self.base:
@@ -150,9 +153,11 @@ class MicClock:
             self.base += (cand - self.base) * 0.002
 
     def index_at(self, t: float):
+        """Номер отсчёта микрофона в момент t; None, пока ось не привязана."""
         return None if self.base is None else (t - self.base) * RATE
 
     def reset(self):
+        """Сбросить привязку оси и счётчик отсчётов."""
         self.base, self.count = None, 0
 
 
@@ -164,6 +169,7 @@ class Ring:
         self.size = size
 
     def get(self, start: int, n: int) -> "np.ndarray":
+        """Скопировать n отсчётов кольца с абсолютного номера start."""
         i = start % self.size
         if i + n <= self.size:
             return self.a[i:i + n].copy()
@@ -171,6 +177,7 @@ class Ring:
         return np.concatenate([self.a[i:], self.a[:n - k]])
 
     def put(self, start: int, x: "np.ndarray", add=False):
+        """Записать блок с номера start; add прибавляет его к тому, что уже лежит."""
         n = len(x)
         i = start % self.size
         k = min(n, self.size - i)
@@ -184,6 +191,7 @@ class Ring:
                 self.a[:n - k] = x[k:]
 
     def zero(self, start: int, n: int):
+        """Записать нули с номера start, не длиннее самого кольца."""
         if n > 0:
             self.put(start, np.zeros(min(n, self.size), np.float32))
 
@@ -208,6 +216,7 @@ class RefTimeline:
                 self.cleared = want
 
     def write(self, idx: int, x: "np.ndarray", mic_now: int):
+        """Прибавить опору с номера idx, если она попадает в окно вокруг микрофона."""
         lo = mic_now - (self.ring.size - FUTURE - 2 * RATE)
         hi = mic_now + FUTURE
         if idx + len(x) <= lo or idx >= hi:
@@ -221,6 +230,7 @@ class RefTimeline:
             self.last_write = max(self.last_write, idx + len(x))
 
     def get(self, start: int, n: int):
+        """Прочитать n отсчётов опоры с номера start."""
         with self.lock:
             return self.ring.get(start, n)
 
@@ -273,6 +283,7 @@ class OutTap:
         self.tl.write(idx, y, self.tl.clock.count)
 
     def end(self, key):
+        """Забыть состояние потока вывода key."""
         with self._lock:
             self._streams.pop(key, None)
 
@@ -288,6 +299,7 @@ class LoopbackRef(threading.Thread):
         self.error = ""
 
     def run(self):
+        """Читать петлю arecord и писать блоки на ось микрофона, пока поток не остановят."""
         n = N * 2
         while not self._halt.is_set():
             try:
@@ -318,6 +330,7 @@ class LoopbackRef(threading.Thread):
                 self._halt.wait(5)
 
     def stop(self):
+        """Остановить поток петли и завершить arecord."""
         self._halt.set()
         if self._proc:
             try:
@@ -390,14 +403,17 @@ class DelayTracker:
         self.jumps = 0
 
     def at(self, m: float):
+        """Задержка в отсчётах на номере m; None, пока замер не принят."""
         return None if self.lag is None else self.lag + self.slope * (m - self.m_ref)
 
     def set(self, lag: float, m: int, slope: float = None):
+        """Запомнить задержку в точке m и наклон дрейфа, если он передан."""
         self.lag, self.m_ref = float(lag), int(m)
         if slope is not None:
             self.slope = slope
 
     def due(self, mic_end: int) -> bool:
+        """Подошло ли время следующего замера задержки."""
         return mic_end >= self._next
 
     def snapshot(self, mic_end: int, mic_ring: Ring, ref: RefTimeline):
@@ -458,6 +474,7 @@ class DelayTracker:
         return False
 
     def drift_ppm(self):
+        """Наклон дрейфа в миллионных; None без задержки или если замеров меньше 20."""
         return None if self.lag is None or len(self.history) < 20 else self.slope * 1e6
 
 
@@ -519,6 +536,7 @@ class EchoFilter:
         self.diverged = 0
 
     def resize(self, parts: int):
+        """Изменить число частей фильтра, перенеся уже накопленные коэффициенты."""
         if parts == self.K:
             return
         K = int(parts)
@@ -550,6 +568,7 @@ class EchoFilter:
         self.adapted = True
 
     def reset(self):
+        """Обнулить оба фильтра и признаки обучения."""
         self.W[:] = 0
         self.Wf[:] = 0
         self.adapted = False
@@ -558,6 +577,7 @@ class EchoFilter:
         self.Pey, self.Pyy = 0.0, 1e-12
 
     def ir(self) -> "np.ndarray":
+        """Импульсная характеристика рабочего фильтра."""
         return np.fft.irfft(self.Wf, axis=1)[:, :self.n].reshape(-1)
 
     def process(self, d: "np.ndarray", x: "np.ndarray"):
@@ -654,6 +674,7 @@ class LinearMicBank:
         self._xref = np.zeros(0, np.float32)
 
     def process(self, mics: "np.ndarray", ref: "np.ndarray") -> "np.ndarray":
+        """Вычесть эхо по каналам блоками и вернуть массив той же длины."""
         mics = np.asarray(mics, np.float32)
         ref = np.asarray(ref, np.float32).reshape(-1)
         if len(ref) < len(mics):
@@ -694,10 +715,12 @@ class ResidualSuppressor:
         self.set(strength, floor_db)
 
     def set(self, strength, floor_db):
+        """Задать силу подавления остатка и нижнюю границу ослабления."""
         self.strength = max(0.0, float(strength))
         self.floor = 10 ** (float(floor_db) / 20)
 
     def process(self, e, y, leak: float, active: bool):
+        """Спектрально ослабить остаток эха и вернуть блок с перекрытием окон."""
         fe = np.fft.rfft(self.win * np.concatenate([self.eprev, e]))
         if active and self.strength > 0:
             fy = np.fft.rfft(self.win * np.concatenate([self.yprev, y]))
@@ -823,6 +846,7 @@ class EchoCanceller:
 
     @property
     def profile(self) -> str:
+        """Короткое имя профиля по устройству вывода и источнику опоры."""
         src = self.cfg["reference"]
         return _slug(self.out_device if src == "output" else f"{self.out_device}+{src}")
 
@@ -902,6 +926,7 @@ class EchoCanceller:
             log.warning("Эхоподавление: профиль не прочитан (%s) — учусь заново", e)
 
     def save_profile(self):
+        """Сохранить рабочий фильтр и задержку в файл профиля, если фильтр уже обучен."""
         p = self._profile_path()
         if not p or not self.filter.adapted:
             return
@@ -935,6 +960,7 @@ class EchoCanceller:
 
     # ---------------- поток микрофона ----------------
     def mic_restarted(self):
+        """Сбросить часы микрофона, если эхоподавление доступно."""
         if self.ok:
             with self.lock:
                 self.clock.reset()
@@ -1068,9 +1094,11 @@ class EchoCanceller:
 
     # ---------------- состояние ----------------
     def active(self) -> bool:
+        """В опоре есть запись не старше двух секунд."""
         return self.ok and self.ref.last_write > self.mic_idx - 2 * RATE
 
     def describe(self) -> dict:
+        """Собрать доступность, задержку, хвост, ERLE, профиль и последнюю подстройку."""
         if not self.ok:
             return {"available": False, "reason": self.reason}
         lag = self.tracker.at(self.mic_idx)

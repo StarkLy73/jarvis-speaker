@@ -29,8 +29,4 @@
 
 ## Как работать отдельно
 
-Править логику диалога — `dialog.py`; новые типы сообщений сервера — `protocol.py`; CLI-файлы — `requests_fs.py`. После правок: `tests/test_dialog.py`, `test_listen.py` и прогон на Pi.
-
-## Тесты
-
-- `tests/test_status.py`, `test_dialog.py`, `test_listen.py`, `test_training.py`, `test_stop.py`
+Править логику диалога — `dialog.py`; новые типы сообщений сервера — `protocol.py`; CLI-файлы — `requests_fs.py`. Проверка на колонке — `jarvis-speaker status` и `jarvis-speaker doctor`.

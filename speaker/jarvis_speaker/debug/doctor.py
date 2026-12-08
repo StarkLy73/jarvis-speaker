@@ -44,6 +44,7 @@ def _groups() -> set:
 
 
 def run_doctor(cfg: dict, used_path) -> int:
+    """Печатает проверки колонки и возвращает 1, если был хотя бы один FAIL."""
     fails = 0
 
     def line(level, text, hint=""):

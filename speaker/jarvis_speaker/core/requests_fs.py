@@ -18,6 +18,7 @@ log = logging.getLogger("app.requests")
 
 
 class RequestsFs:
+    """Выполняет команды, пришедшие файлами в каталог состояния."""
     def __init__(self, app: "App"):
         self.app = app
 

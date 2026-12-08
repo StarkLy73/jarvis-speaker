@@ -47,6 +47,7 @@ def positions_from(cfg: dict | None, channels: int) -> np.ndarray:
 
 
 def layout_of(pos: np.ndarray) -> str:
+    """Вернуть «linear», если точки почти на прямой, иначе «square»."""
     c = pos - pos.mean(axis=0)
     if len(pos) < 3:
         return "linear"
@@ -96,6 +97,7 @@ def azimuth_of(pos, delays, rate: int):
 
 
 def dbfs(x: np.ndarray) -> float:
+    """Среднеквадратичный уровень массива в дБ полной шкалы; пустой вход — −100."""
     x = np.asarray(x, np.float64).reshape(-1)
     if not len(x):
         return -100.0
@@ -153,6 +155,7 @@ def delay_and_sum(x: np.ndarray, delays: np.ndarray) -> np.ndarray:
 
 
 def band_energy(y: np.ndarray, rate: int) -> float:
+    """Сумма энергии спектра в полосе 300–3500 Гц."""
     y = np.asarray(y, np.float64).reshape(-1)
     if len(y) < 8:
         return 0.0
@@ -185,6 +188,7 @@ class MonoNorm:
         return x * np.float32(10 ** (want / 20.0))
 
     def apply_float(self, x: np.ndarray) -> np.ndarray:
+        """Плавно вести усиление float-моно к цели; усиление меньше 0,4 дБ не применяет."""
         x = np.asarray(x, np.float32).reshape(-1)
         want = self._want(dbfs(x))
         self.gain_db += 0.45 * (want - self.gain_db)
@@ -193,6 +197,7 @@ class MonoNorm:
         return x * np.float32(10 ** (self.gain_db / 20.0))
 
     def apply(self, frame: bytes) -> bytes:
+        """Усилить кадр S16 тем же коэффициентом и вернуть байты."""
         x = np.frombuffer(frame, dtype="<i2").astype(np.float32) / 32768.0
         y = self.apply_float(x)
         return np.clip(np.round(y * 32768.0), -32768, 32767).astype("<i2").tobytes()
@@ -227,6 +232,7 @@ class ChanRing:
         self.n = 0
 
     def write(self, x: np.ndarray):
+        """Дописать кадры каналов в кольцо; кусок длиннее кольца оставляет только хвост."""
         x = np.asarray(x, np.float32)
         n = len(x)
         if n >= self.cap:
@@ -238,6 +244,7 @@ class ChanRing:
             self.n += n
 
     def latest(self, n: int) -> np.ndarray:
+        """Вернуть копию последних n отсчётов, не больше уже записанного."""
         n = min(int(n), len(self.buf), self.n)
         if n <= 0:
             return np.zeros((0, self.buf.shape[1]), np.float32)
@@ -302,6 +309,7 @@ class ArrayFront:
         self.locked = True
 
     def hold(self, delays):
+        """Зафиксировать луч и запомнить переданные задержки каналов."""
         self.locked = True
         self.delays = np.asarray(delays, np.float64).reshape(-1)[:self.channels]
         az = self.azimuth
@@ -314,6 +322,7 @@ class ArrayFront:
         return azimuth_of(self.pos, self.delays, self.proc_rate)
 
     def release(self):
+        """Снять фиксацию луча и забыть сглаженные энергии."""
         self.locked = False
         self._ema = None
 
@@ -384,6 +393,7 @@ class ArrayFront:
         self.delays = 0.9 * self.delays + 0.1 * est
 
     def process(self, raw: bytes, echo=None, playing: bool = False, t: float = None) -> bytes:
+        """Собрать моно 16 кГц: подготовка каналов, эхо и луч, без нормализации."""
         x = self._prepare(raw)
         x = self._cancel(x, echo, t)
         if self.proc_rate != self.capture_rate and not self.fell_back:

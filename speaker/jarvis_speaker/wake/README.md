@@ -35,11 +35,6 @@
 
 ```bash
 python -m jarvis_speaker --wake-file a.wav
-python tests/test_wake.py
-python tests/test_feedback.py
-python tests/test_listen.py
 ```
 
-## Тесты
-
-`test_wake`, `test_wake_clip`, `test_feedback`, `test_listen`.
+На колонке порог смотрят через `jarvis-speaker wake-test`.

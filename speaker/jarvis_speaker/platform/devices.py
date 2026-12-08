@@ -25,6 +25,7 @@ def _list(cmd: str) -> list[tuple[str, str]]:
 
 
 def find_mic() -> str | None:
+    """Ищет карту записи в arecord -l: сначала по известным именам микрофонных плат."""
     devs = _list("arecord")
     for dev, desc in devs:
         if any(h in desc.lower() for h in _MIC_HINTS):
@@ -33,6 +34,7 @@ def find_mic() -> str | None:
 
 
 def find_speaker() -> str | None:
+    """Ищет карту воспроизведения в aplay -l, пропуская HDMI и микрофонные платы."""
     devs = _list("aplay")
     # AC108 — плата микрофонов; HDMI обычно не нужен
     good = [d for d in devs
@@ -47,6 +49,7 @@ def find_speaker() -> str | None:
 
 
 def resolve(cfg_audio: dict) -> tuple[str | None, str | None]:
+    """Подставляет вместо auto найденные устройства микрофона и динамика."""
     mic, spk = cfg_audio["mic"], cfg_audio["speaker"]
     if mic == "auto":
         mic = find_mic()

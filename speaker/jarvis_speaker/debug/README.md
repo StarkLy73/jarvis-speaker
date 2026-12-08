@@ -24,13 +24,6 @@
 
 ## Как работать отдельно
 
-```bash
-python tests/test_debug.py
-# на Pi: jarvis-speaker monitor | doctor | demo | clips | snapshot
-```
+На колонке: `jarvis-speaker monitor`, `doctor`, `demo`, `clips`, `snapshot`.
 
 `doctor` рассчитан на Linux (grp, SPI, ALSA).
-
-## Тесты
-
-- `tests/test_debug.py`

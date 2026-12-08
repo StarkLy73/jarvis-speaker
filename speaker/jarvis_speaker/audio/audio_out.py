@@ -119,6 +119,7 @@ def stretch_pcm(data: bytes, width: int, channels: int, ratio: float) -> bytes:
 
 class _Stream:
     def __init__(self, sid, rate, channels, fmt, extra_db, prev):
+        """Запомнить формат потока, очередь кадров и нулевую позицию воспроизведения."""
         self.id = sid
         self.rate, self.ch, self.fmt = int(rate), int(channels), fmt
         self.alsa, self.width = FORMATS[fmt]
@@ -149,9 +150,11 @@ class _Stream:
         self.song_t = None
 
     def live(self) -> bool:
+        """Поток ещё не закончен и его не оборвали."""
         return not (self.done.is_set() or self.killed)
 
     def kill(self):
+        """Пометить поток оборванным, разбудить очередь и убить aplay."""
         self.killed = True
         self.q.put(None)
         p = self.proc
@@ -163,6 +166,8 @@ class _Stream:
 
 
 class AudioOut:
+    """Воспроизведение потоков PCM через aplay с громкостью колонки."""
+
     def __init__(self, device, prebuffer_ms=150, simulate=False,
                  on_finished=None, gain_fn=None, buffer_ms=200, fade_ms=500):
         self.device = device
@@ -258,6 +263,7 @@ class AudioOut:
         s.ratio = 1.0 + max(-0.012, min(0.012, err / 4.0))
 
     def bytes_per_second(self) -> int:
+        """Байт в секунду текущего потока или 96000, если потока нет."""
         s = self._cur
         return s.bps if s is not None else 96000
 
@@ -362,12 +368,14 @@ class AudioOut:
         return gain_ramp(chunk, base * src, base * dst, p0, p1, width, stream.ch)
 
     def write(self, data: bytes) -> None:
+        """Поставить байты в текущий поток, если он ещё принимает звук."""
         s = self._cur
         if s is not None and s.live() and not s.fading and not s.ended:
             s.rx += len(data)
             s.q.put(data)
 
     def end(self) -> None:
+        """Сообщить текущему потоку, что байты кончились и его надо доиграть."""
         s = self._cur
         if s is not None and s.live() and not s.fading and not s.ended:
             s.ended = True

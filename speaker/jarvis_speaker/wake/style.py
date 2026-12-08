@@ -34,6 +34,7 @@ def _db(v):
 
 
 def frame_levels(x, frame=FRAME):
+    """Уровень каждого кадра в дБ; если целого кадра нет — −100."""
     n = len(x) // frame
     if n == 0:
         return np.array([-100.0])
@@ -42,10 +43,12 @@ def frame_levels(x, frame=FRAME):
 
 
 def floor_db(levels):
+    """20-й процентиль переданных уровней кадров."""
     return float(np.percentile(levels, 20))
 
 
 def speech_bounds(x, floor=None):
+    """Границы самого заметного речевого куска или None, если его не выделить."""
     lv = frame_levels(x)
     if len(lv) < 5:
         return None
@@ -91,6 +94,7 @@ def _pitch(frame):
 
 
 def style_features(x, bounds=None, floor=None):
+    """Акустические признаки речевого куска; без речи вернуть пустой словарь."""
     x = np.asarray(x, np.int16)
     fl = floor_db(frame_levels(x)) if floor is None else floor
     if bounds is None:
@@ -153,6 +157,8 @@ def style_features(x, bounds=None, floor=None):
 
 
 class StyleModel:
+    """Классификатор интонации: нормировка и логистическая регрессия из файла jarvis-style-1."""
+
     def __init__(self, path):
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
@@ -172,6 +178,7 @@ class StyleModel:
         self.min_conf = float(d.get("min_conf") or 0.0)
 
     def vector(self, window, audio_tail):
+        """Собрать вектор из эмбеддингов и акустики; None, если речевых признаков нет."""
         sf = style_features(audio_tail)
         if not sf:
             return None
@@ -183,6 +190,7 @@ class StyleModel:
         return np.concatenate(parts)
 
     def classify(self, window, audio_tail):
+        """Вернуть класс и вероятности; без вектора — None и пустой словарь, слабая вероятность заменяется запасным классом."""
         v = self.vector(window, audio_tail)
         if v is None:
             return None, {}

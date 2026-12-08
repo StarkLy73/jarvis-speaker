@@ -13,6 +13,7 @@ log = logging.getLogger("app.settings")
 
 
 class Settings:
+    """Применяет на колонке настройки, присланные сервером."""
     def __init__(self, app: "App"):
         self.app = app
 
@@ -85,6 +86,7 @@ class Settings:
 
 
     def aec_busy(self) -> str:
+        """Возвращает причину, почему подстройку эха начинать нельзя, или пустую строку."""
         app = self.app
         if app.turn is not None or app.resolver.state not in ("ready",):
             return "колонка занята разговором"
@@ -149,6 +151,7 @@ class Settings:
 
 
     def apply_mic(self, ch: dict):
+        """Применяет настройки микрофона и отправляет их серверу событием mic."""
         app = self.app
         d = app.mic_ctl.apply(ch)
         app.link.send_json("event", name="mic", data=d)
