@@ -2,6 +2,12 @@
 
 Нет данных — динамик молчит, и слух остаётся на своём тихом тракте.
 Короткая тишина внутри музыки опору не обрывает: иначе режимы мигали бы.
+
+Байты из трубы не вырезаются сами по себе. Микрофон и опора приходят разными
+часами, но пока оба потока целые, их можно поставить кадр к кадру. Дыра только
+в одной дорожке сдвигает следующую музыку относительно микрофона, и фильтр
+эха вычитает не тот кусок. Если очередь микрофона выбросила кадры, ровно
+столько же старых отсчётов опоры убирает skip: обе дорожки теряют один интервал.
 """
 from __future__ import annotations
 
@@ -22,41 +28,40 @@ class SpeakerRef:
         self.buf = bytearray()
         self.until = 0.0
         self.dead = not path
-        self.skipped = 0
+        self._owe = 0
 
     def take(self, n: int) -> np.ndarray | None:
-        """n отсчётов 48 кГц либо None, если колонка молчит."""
+        """n отсчётов 48 кГц либо None, если колонка молчит.
+
+        Кусок короче кадра остаётся в буфере и не выбрасывается. Пока кадр
+        не собрался, наружу идёт тишина удержания.
+        """
         if self.dead or n <= 0:
             return None
         self._fill()
+        self._pay()
         need = n * 2
         if len(self.buf) < need:
             return self._hold(n)
         raw = bytes(self.buf[:need])
         del self.buf[:need]
         pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) * np.float32(1.0 / 32768.0)
-        # Выше 2 с — часы разъехались. Лишнее запоминаем в skipped:
-        # цикл выкинет и микрофон, и эту опору, комнату фильтра не трогая.
-        if len(self.buf) > need * 100:
-            keep = need * 50
-            drop = len(self.buf) - keep
-            drop -= drop % 2
-            if drop > 0:
-                del self.buf[:drop]
-                self.skipped += drop // 2
         if float(np.dot(pcm, pcm)) > n * 1e-7:
             self.until = time.monotonic() + HOLD_S
             return pcm
         return self._hold(n)
 
-    def drop_pending(self) -> int:
-        """Выбрасывает уже прочитанную опору. Следующий кадр — текущий звук динамика."""
-        if self.dead:
+    def skip(self, samples: int) -> int:
+        """Убрать самые старые отсчёты: микрофон уже выбросил те же миллисекунды.
+
+        Если этих байт ещё нет в буфере, долг гасится следующим чтением трубы,
+        раньше чем кадр попадёт в фильтр.
+        """
+        self._owe += max(0, int(samples))
+        if self.dead or self._owe <= 0:
             return 0
         self._fill()
-        n = len(self.buf) // 2
-        del self.buf[:]
-        return n
+        return self._pay()
 
     def close(self) -> None:
         """Закрывает файл опоры, если он был открыт."""
@@ -66,6 +71,19 @@ class SpeakerRef:
             except OSError:
                 pass
             self.fd = None
+
+    def _pay(self) -> int:
+        if self._owe <= 0 or not self.buf:
+            return 0
+        need = self._owe * 2
+        have = len(self.buf) - len(self.buf) % 2
+        take = min(need, have)
+        if take <= 0:
+            return 0
+        del self.buf[:take]
+        done = take // 2
+        self._owe -= done
+        return done
 
     def _hold(self, n: int) -> np.ndarray | None:
         if time.monotonic() < self.until:

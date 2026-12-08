@@ -404,6 +404,70 @@ def check_stall_keeps_room():
     ear.close()
 
 
+def check_ref_keeps_bytes():
+    """Длинная опора не режется, а выброшенный кадр микрофона снимает те же отсчёты."""
+    from .ref import SpeakerRef
+
+    n = 48000 * 3
+    pcm = (np.ones(n, np.int16) * 1000).tobytes()
+    ref = SpeakerRef("")
+    ref.dead = False
+    ref.buf = bytearray(pcm)
+    ref._fill = lambda: None
+    got = ref.take(960)
+    _check(got is not None and len(got) == 960, "кадр опоры целый")
+    left = len(ref.buf) // 2
+    _check(left == n - 960, f"остаток опоры на месте ({left} отсчётов)")
+    ref.skip(1000)
+    _check(len(ref.buf) // 2 == n - 960 - 1000, "skip снимает ровно долг микрофона")
+    nxt = ref.take(960)
+    _check(nxt is not None and len(nxt) == 960, "после skip кадр снова целый")
+
+
+def check_ref_fifo_keeps_tail():
+    """Короткая запись в трубу не выбрасывает хвост куска."""
+    import os
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "speaker"
+    sys.path.insert(0, str(root))
+    from jarvis_speaker.audio.from_hearing import RefFifo
+
+    fd, path = tempfile.mkstemp()
+    os.close(fd)
+    try:
+        out = RefFifo(path)
+        out.fd = os.open(path, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+        real = os.write
+        state = {"block": True}
+
+        def short(wfd, data):
+            if wfd != out.fd:
+                return real(wfd, data)
+            if state["block"]:
+                state["block"] = False
+                raise BlockingIOError()
+            return real(wfd, data[:3] if len(data) > 3 else data)
+
+        os.write = short
+        try:
+            out._unsent.extend(b"abcdefghij")
+            out._flush()
+            _check(bytes(out._unsent) == b"abcdefghij", "непринятый кусок остаётся в буфере")
+            out._flush()
+        finally:
+            os.write = real
+        os.close(out.fd)
+        out.fd = None
+        got = open(path, "rb").read()
+        _check(got == b"abcdefghij", f"в трубу ушёл весь кусок ({got!r})")
+        _check(len(out._unsent) == 0, "хвост опоры не остался недописанным")
+    finally:
+        os.remove(path)
+
+
 def main():
     """Прогоняет все проверки и печатает, что самопроверка пройдена."""
     check_direction()
@@ -413,6 +477,8 @@ def main():
     check_aec_survives_gap()
     check_aec_recovers()
     check_stall_keeps_room()
+    check_ref_keeps_bytes()
+    check_ref_fifo_keeps_tail()
     check_delay()
     check_paths()
     check_refine()

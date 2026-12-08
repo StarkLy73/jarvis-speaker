@@ -2,7 +2,8 @@
 
 Слух уже подтвердил кодовое слово и держит луч. Здесь только приём
 направления, фразы и дальнейшей речи, плюс опора динамика для его эха.
-Кольцо рисует сама колонка.
+Опора пишется в fifo целиком: хвост, который ядро не приняло сразу,
+дописывается следующим разом. Кольцо рисует сама колонка.
 """
 from __future__ import annotations
 
@@ -243,13 +244,25 @@ class HearingIn(threading.Thread):
 
 
 class RefFifo:
-    """То, что ушло в динамик, — в fifo слуха: 48 кГц, моно, s16le."""
+    """То, что ушло в динамик, — в fifo слуха: 48 кГц, моно, s16le.
+
+    Труба неблокирующая, поэтому одна запись часто принимает только начало куска.
+    Хвост остаётся в `_unsent` и дописывается следующим разом, в том же порядке.
+    Выбросить его нельзя: микрофон эти миллисекунды уже слышит, а дыра в опоре
+    навсегда сдвигает дорожки, и подавление падает в ноль.
+
+    Пока fifo никто не читает, копить нечего: слух ещё не пишет и микрофон.
+    Если читатель закрылся, недописанный хвост тоже выбрасывается — новой сессии
+    нужен звук с этого момента, а не конец прошлой.
+    """
 
     def __init__(self, path: str = REF):
         self.path = path
         self.fd = None
         self._pend = array.array("h")
         self._pos = 0.0
+        self._unsent = bytearray()
+        self._warned = False
 
     def __call__(self, key, rate, channels, width, data: bytes, t_write: float):
         pcm = self._to_48(data, int(rate), int(channels), int(width))
@@ -259,12 +272,8 @@ class RefFifo:
             self._open()
         if self.fd is None:
             return
-        try:
-            os.write(self.fd, pcm)
-        except BlockingIOError:
-            return
-        except OSError:
-            self._close()
+        self._unsent.extend(pcm)
+        self._flush()
 
     def _open(self):
         if not os.path.exists(self.path):
@@ -273,6 +282,14 @@ class RefFifo:
             self.fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)
         except OSError:
             self.fd = None
+            return
+        # Запас около десяти секунд. Иначе ядро принимает лишь долю кадра,
+        # и хвост пришлось бы держать на каждом шаге.
+        try:
+            import fcntl
+            fcntl.fcntl(self.fd, 1031, 1 << 20)  # F_SETPIPE_SZ
+        except (ImportError, OSError):
+            pass
 
     def _close(self):
         if self.fd is not None:
@@ -281,6 +298,28 @@ class RefFifo:
             except OSError:
                 pass
             self.fd = None
+
+    def _flush(self) -> None:
+        """Пишет всё, что уже переведено в 48 кГц. Короткий приём ядра хвост не выбрасывает."""
+        while self._unsent and self.fd is not None:
+            try:
+                n = os.write(self.fd, self._unsent)
+            except BlockingIOError:
+                break
+            except OSError:
+                self._close()
+                self._unsent.clear()
+                self._warned = False
+                return
+            if n <= 0:
+                break
+            del self._unsent[:n]
+        waiting = len(self._unsent) // 2
+        if waiting > 48000 and not self._warned:
+            self._warned = True
+            log.warning("Опора ждёт слух: %d мс ещё не вошли в трубу", waiting * 1000 // 48000)
+        elif waiting == 0:
+            self._warned = False
 
     def _to_48(self, data: bytes, rate: int, channels: int, width: int) -> bytes:
         if width == 4:

@@ -50,14 +50,14 @@ STALL_S = 0.25              # дольше — микрофон и опора у
 def release_stall(frames: queue.Queue, speaker, hearing) -> int:
     """Кадры, снятые пока расчёт не успевал за звуком.
 
-    Их нельзя отдать фильтру следом: опора за это время ушла вперёд,
-    вычитание смотрит не в ту музыку и подавление падает в ноль.
-    Комнату фильтр не забывает.
+    Столько же старой опоры уходит вместе с ними. Остальная опора остаётся
+    в своём порядке: вырезать её отдельно значило бы сдвинуть музыку
+    относительно микрофона. Комнату фильтр не забывает.
     """
     stale = discard_pending(frames)
-    speaker.skipped = 0
-    speaker.drop_pending()
-    hearing.resync_after_gap()
+    if stale:
+        speaker.skip(stale * CHUNK)
+        hearing.resync_after_gap()
     return stale
 
 
@@ -107,10 +107,19 @@ class _Mic:
         self.device = device
         self.need = CHUNK * CHANNELS * 4
         self.frames = queue.Queue(maxsize=int(8.0 * RATE / CHUNK))
+        self._dropped = 0
+        self._drop_lock = threading.Lock()
         self._stop = threading.Event()
         self._proc = None
         self._thread = threading.Thread(target=self._run, name="mic", daemon=True)
         self._thread.start()
+
+    def take_dropped(self) -> int:
+        """Сколько кадров очередь выкинула с прошлого вопроса. Счётчик после этого нулевой."""
+        with self._drop_lock:
+            n = self._dropped
+            self._dropped = 0
+            return n
 
     def _offer(self, frame: bytes):
         try:
@@ -118,14 +127,20 @@ class _Mic:
             return
         except queue.Full:
             pass
+        dropped = 0
         try:
             self.frames.get_nowait()
+            dropped += 1
         except queue.Empty:
             pass
         try:
             self.frames.put_nowait(frame)
         except queue.Full:
+            dropped += 1
             log.warning("Кадр микрофона потерян: обработка не успевает")
+        if dropped:
+            with self._drop_lock:
+                self._dropped += dropped
 
     def _run(self):
         while not self._stop.is_set():
@@ -277,10 +292,13 @@ def main(argv=None):
                 continue
             samples, peak = samples_from_s32(raw, CHANNELS)
             pga.observe(peak)
+            lost = mic.take_dropped()
+            if lost:
+                speaker.skip(lost * CHUNK)
             t_push = time.monotonic()
             ref = speaker.take(len(samples))
             step = hearing.push(samples, ref)
-            stalled = (time.monotonic() - t_push) >= STALL_S or speaker.skipped > 0
+            stalled = (time.monotonic() - t_push) >= STALL_S
             probe.push("mic", hearing.ear_mic)
             probe.push("heard", hearing.ear_heard)
             probe.push("live", hearing.ear_live)
@@ -301,18 +319,20 @@ def main(argv=None):
             if step.live is not None and wav is not None:
                 wav.writeframes(np.asarray(step.live, np.int16).tobytes())
             if stalled:
-                skipped = speaker.skipped
                 stale = release_stall(mic.frames, speaker, hearing)
-                if stale or skipped:
+                if stale:
                     log.info(
-                        "Расчёт не успевал за звуком: выбрасываю %d мс микрофона и опору, комнату фильтра оставляю",
+                        "Расчёт не успевал за звуком: выбрасываю %d мс микрофона и столько же опоры, комнату фильтра оставляю",
                         stale * CHUNK * 1000 // RATE,
                     )
             elif step.phrase is not None:
                 # Очередь за время решения нельзя слать следом за фразой: сервер примет
-                # запас за уже прошедшее ожидание речи. Дальше — только новый звук.
+                # запас за уже прошедшее ожидание речи. Та же длина уходит из опоры,
+                # иначе следующая музыка встанет не напротив микрофона.
                 stale = discard_pending(mic.frames)
                 if stale:
+                    speaker.skip(stale * CHUNK)
+                    hearing.resync_after_gap()
                     log.info(
                         "Пока слово уточнялось, микрофон копил %d мс. Этот звук серверу не уходит",
                         stale * CHUNK * 1000 // RATE,
