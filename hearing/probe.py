@@ -4,6 +4,7 @@
 /trace.json — эти же числа, их рисует браузер.
 /mic.wav — четыре микрофона, сведённые в моно 16 кГц, ещё до эха.
 /audio.wav — моно после эха, луча, постфильтра и подъёма к уровню слова.
+/det.wav — те же 20 с, что на графиках: звук, который пришёл в детектор.
 /listen.wav — моно, которое после пика уходит на сервер: луч и нормализатор.
 Тот же адрес забирает стенд сервера.
 """
@@ -132,6 +133,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._audio("heard")
         elif path == "/listen.wav":
             self._audio("live")
+        elif path == "/det.wav":
+            fn = getattr(self.owner, "detector_wav", None)
+            body = b"" if fn is None else fn()
+            if not body:
+                self._text(204, b"")
+                return
+            self._text(200, body, "audio/wav")
         else:
             self._text(404, b"not found\n")
 

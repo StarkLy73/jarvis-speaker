@@ -18,7 +18,16 @@ import numpy as np
 from .aec import MicBank
 from .confirm import POST_MS
 from .delay import RefAlign
-from .doa import analysis_block, delay_and_sum, delay_and_sum_fast, estimate, external_energy
+from .doa import (
+    TalkerSeek,
+    analysis_block,
+    band_energy,
+    beam_speech,
+    delay_and_sum,
+    delay_and_sum_fast,
+    estimate,
+    external_energy,
+)
 from .dsp import (
     CAPTURE_RATE,
     OUT_RATE,
@@ -156,9 +165,8 @@ class Hearing:
         self._echo_i = None
         self._beam_state = {}
         self._beam_c = 0.0
-        self._side_base = None
+        self.seek = TalkerSeek()
         self._side_hold = None
-        self._side_quiet = 0
         self._echo_n = 0
         self._erle_hold = 0.0
         self._good_lag = None
@@ -297,6 +305,8 @@ class Hearing:
         self._down.reset()
         self._down_ref.reset()
         self.align.resume()
+        self.seek.reset()
+        self._side_hold = None
         self.echo_ring.n = 0
         self.echo_ring.i = 0
         self._echo_n = 0
@@ -323,6 +333,8 @@ class Hearing:
         self.decim.reset()
         self._down.reset()
         self._down_ref.reset()
+        self.seek.reset()
+        self._side_hold = None
         if echo:
             self.align.resume()
         else:
@@ -455,9 +467,12 @@ class Hearing:
             mic_db = dbfs(low[:, ch])
             out_db = dbfs(clean[:, ch])
             if self.align.ready:
-                where = "—" if self.azimuth is None else f"{math.degrees(self.azimuth) % 360:.0f}°"
-                if self._side_hold is not None:
-                    where += " держу"
+                if self.azimuth is None:
+                    where = "круг"
+                else:
+                    where = f"{math.degrees(self.azimuth) % 360:.0f}°"
+                    if self.seek.holding:
+                        where += " держу"
                 driver = "—" if self._echo_deg is None else f"{self._echo_deg:.0f}°"
                 wake = "—" if self._wake_db is None else f"{self._wake_db:.1f} дБ"
                 log.info(
@@ -535,89 +550,40 @@ class Hearing:
             return self.norm.apply(mono)
         return self.norm.once(mono)
 
-    def _on_cabinet(self, index: int) -> bool:
-        if self._echo_i is None:
-            return False
-        az = float(self.angles[int(index)])
-        echo = float(self.angles[int(self._echo_i)])
-        return (
-            angle_diff(az, echo) <= math.radians(50.0)
-            or angle_diff(az, echo + math.pi) <= math.radians(50.0)
-        )
-
-    def _hold_onset(self, e: np.ndarray, n: int) -> np.ndarray:
-        """Речь сбоку короткая. Как только луч вспыхнул — держим его, пока вспышка не спадёт.
-
-        Иначе остаток музыки с другой стороны забирает луч между слогами,
-        и детектор видит слово одним кадром.
-        """
-        e = np.asarray(e, np.float64)
-        if self._side_base is None or len(self._side_base) != len(e):
-            self._side_base = e.copy()
-            self._side_hold = None
-            self._side_quiet = 0
-        onset = e / (self._side_base + 1e-12)
-        if self._side_hold is not None and self._on_cabinet(self._side_hold):
-            self._side_hold = None
-            self._side_quiet = 0
-        if self._side_hold is not None:
-            if float(onset[self._side_hold]) < 1.5:
-                self._side_quiet += int(n)
-                if self._side_quiet > int(0.45 * self.proc_rate):
-                    self._side_hold = None
-                    self._side_quiet = 0
-            else:
-                self._side_quiet = 0
-        if self._side_hold is None:
-            order = np.argsort(onset)
-            i = int(order[-1])
-            loud = float(e.max())
-            others = np.delete(onset, i)
-            # Вспышка только в одном луче — речь. Общий скачок — громче стала музыка.
-            if (
-                loud > 0.0
-                and float(onset[i]) >= 3.0
-                and float(e[i]) >= 0.35 * loud
-                and (len(others) == 0 or float(np.median(others)) < 1.8)
-                and not self._on_cabinet(i)
-            ):
-                self._side_hold = i
-                self._side_quiet = 0
-            self._side_base = 0.99 * self._side_base + 0.01 * e
-        if self._side_hold is None:
-            return e
-        held = np.zeros_like(e)
-        held[self._side_hold] = max(float(e[self._side_hold]), 1e-6)
-        return held
-
     def _listen(self, x: np.ndarray, ref=None, raw=None) -> Step:
         n = len(x)
+        ref_e = None
         if self._echo and ref is not None:
-            e, echo_i = external_energy(
-                x, raw, ref, self.angles, self.proc_rate, self._echo_i, self._beam_state,
+            coarse = self.seek.coarse
+            _scores, echo_i = external_energy(
+                x, raw, ref, coarse, self.proc_rate, self._echo_i, self._beam_state,
             )
             self._echo_i = echo_i
             if echo_i is None:
                 self._echo_deg = None
             else:
-                self._echo_deg = float(math.degrees(self.angles[echo_i]) % 360.0)
+                self._echo_deg = float(math.degrees(coarse[echo_i]) % 360.0)
+            got = self._beam_state.get("c")
+            if got is not None and echo_i is not None and len(got) > int(echo_i):
+                self._beam_c = float(got[int(echo_i)])
+            ref_e = band_energy(
+                np.asarray(ref, np.float32).reshape(-1), self.proc_rate, 300.0, 3400.0,
+            )
+        angles = self.seek.probe_angles()
+        e = beam_speech(x, angles, self.proc_rate)
+        az = self.seek.step(angles, e, n, self.proc_rate, ref_e)
+        self._side_hold = 0 if self.seek.holding else None
+        if az is None:
+            self.delays = np.zeros(self.channels, np.float64)
+            self.azimuth = None
+            self.beam = 0
         else:
-            energies = []
-            for geom in self._geom():
-                delays = geom - geom[0]
-                y = delay_and_sum_fast(x, delays)
-                energies.append(float(np.dot(y, y)))
-            e = np.asarray(energies, np.float64)
-        if self._echo:
-            e = self._hold_onset(e, n)
-        self.ema = e if self.ema is None else 0.8 * self.ema + 0.2 * e
-        self.beam = int(np.argmax(self.ema))
-        got = self._beam_state.get("c") if self._echo else None
-        if got is not None and len(got) > self.beam:
-            self._beam_c = float(got[self.beam])
-        geom = self._geom()[self.beam]
-        self.delays = np.asarray(geom - geom[0], np.float64)
-        self.azimuth = float(self.angles[self.beam])
+            delay = arrival_delays(self.pos, float(az), self.proc_rate)
+            self.delays = np.asarray(delay - delay[0], np.float64)
+            self.azimuth = float(az)
+            err = np.arctan2(np.sin(self.angles - self.azimuth), np.cos(self.angles - self.azimuth))
+            self.beam = int(np.argmin(np.abs(err)))
+        self._mark_aim()
         mono = self._mono(self.delays, n)
         self._last_voiced = self.speech.voiced(_rms(mono))
         heard = self._feed_wake(mono)
@@ -752,13 +718,14 @@ class Hearing:
         delays = arrival_delays(self.pos, azimuth, self.proc_rate)
         self.delays = np.asarray(delays - delays[0], np.float64)
         self.azimuth = azimuth
+        self.seek.remember(azimuth)
         self.mode = "track"
         self._track_fill = 0
         self._last_voice = time.monotonic()
         self._wake_until = time.monotonic() + 1.0
         self._refine_left = 0
         if self.leds_on:
-            self.ring_hw.show_wake(self.angles, self.ema if self.ema is not None else [])
+            self.ring_hw.show_wake(self.seek.coarse, self.seek.coarse_energy)
         self._paint_track()
         log.info("Слабое слово подтверждено уточнением, луч %d°", int(deg))
         return Step("track", self.azimuth, phrase=pcm, scores=(score,), word=self.word)
@@ -813,9 +780,11 @@ class Hearing:
     def _detector_pcm(self, out: np.ndarray, floor=None) -> bool:
         if len(out) == 0:
             return False
+        pcm = pcm16(out)
+        self.trace.note_wave(pcm)
         try:
             with self._det_lock:
-                fired = bool(self.detector.feed(pcm16(out), floor=floor))
+                fired = bool(self.detector.feed(pcm, floor=floor))
         except Exception:
             log.exception("детектор")
             return False
@@ -827,21 +796,26 @@ class Hearing:
         self._beam_deg = self._az_deg()
         window = self.ring.latest(analysis_block(self.proc_rate) * 2)
         delays, sharp, az = estimate(window, self.proc_rate)
-        beam_az = float(self.angles[self.beam])
-        if sharp and az is not None and angle_diff(az, beam_az) <= BEAM_HALF:
+        beam_az = self.azimuth
+        if sharp and az is not None and (beam_az is None or angle_diff(az, beam_az) <= BEAM_HALF):
             self.delays = np.asarray(delays, np.float64)
             self.azimuth = float(az)
+            self.seek.remember(float(az))
             log.info("Направление слова: %.0f° (уточнено внутри луча)", math.degrees(az) % 360.0)
-        else:
+        elif beam_az is not None:
             self.azimuth = beam_az
-            log.info("Направление слова: широкий луч %.0f°", math.degrees(beam_az) % 360.0)
+            self.seek.remember(float(beam_az))
+            log.info("Направление слова: луч %.0f°", math.degrees(beam_az) % 360.0)
+        else:
+            self.delays = np.zeros(self.channels, np.float64)
+            log.info("Направление слова: круг, острый пик не нашёлся")
         self.mode = "confirm"
         self.word = getattr(self.detector, "word", "") or ""
         self._got_after = 0
         self._post_need = int(POST_MS * self.proc_rate / 1000)
         self._wake_until = time.monotonic() + 1.0
         if self.leds_on:
-            self.ring_hw.show_wake(self.angles, self.ema if self.ema is not None else [])
+            self.ring_hw.show_wake(self.seek.coarse, self.seek.coarse_energy)
         n = len(getattr(self.detector, "hit_scores", ()) or ())
         log.info("Кодовое слово «%s»: %d кадра подряд, дослушиваю хвост %d мс",
                  self.word, n or 1, POST_MS)
@@ -870,6 +844,7 @@ class Hearing:
         return True
 
     def _confirm(self, x: np.ndarray) -> Step:
+        self._mark_aim()
         self._watch_score(x)
         self._got_after += len(x)
         if self._got_after < self._post_need:
@@ -909,8 +884,11 @@ class Hearing:
             leveled = self._to16(mono, streaming=True)
             opened = self._detector_pcm(leveled) and self._open_on_score()
         if opened:
+            self._mark_aim()
             return Step("confirm", self.azimuth, word=self.word)
         voiced = self.speech.voiced(_rms(mono))
+        self._last_voiced = voiced
+        self._mark_aim()
         now = time.monotonic()
         if voiced:
             self._last_voice = now
@@ -983,6 +961,14 @@ class Hearing:
         log.info("Длинная пауза, отпускаю луч")
         self.release()
         return Step("listen", rejected=False)
+
+    def _mark_aim(self) -> None:
+        """Пишет текущий азимут на шкалу страницы. Речь — захват ищущего луча."""
+        if self.mode == "listen":
+            speech = bool(self.seek.holding)
+        else:
+            speech = bool(self._last_voiced)
+        self.trace.note_beam(self._az_deg(), speech)
 
     def _az_deg(self):
         if self.azimuth is None:
@@ -1095,6 +1081,10 @@ class Hearing:
             "scout": round(float(self.scout), 3),
             "threshold": round(thr, 3),
             "azimuth": None if az is None else round(az, 1),
+            "speech": bool(self.seek.holding) if self.mode == "listen" else bool(self._last_voiced),
+            "aims": [round(math.degrees(a) % 360.0, 1) for a in self.seek.memory],
+            "beam_count": int(len(self.angles)),
+            "beam_step": 5,
             "streak": int(getattr(det, "streak", 0) or 0),
             "patience": int(getattr(det, "patience", 0) or 0),
             "lag_ms": lag_ms,

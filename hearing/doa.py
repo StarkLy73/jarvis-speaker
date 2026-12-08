@@ -11,7 +11,7 @@ import math
 import numpy as np
 
 from .dsp import fractional_shift
-from .geom import angle_diff, arrival_delays, azimuth_of, positions
+from .geom import SPEED, angle_diff, arrival_delays, azimuth_of, positions
 
 F_LO = 1000.0
 F_HI = 2800.0
@@ -170,13 +170,330 @@ def _abs_corr(a: np.ndarray, b: np.ndarray) -> float:
     return abs(float(np.dot(aa, bb)) / den)
 
 
-def external_energy(clean: np.ndarray, raw, ref, angles: np.ndarray, rate: int, hold=None, state=None):
-    """Энергия лучей, из которой убрана сама колонка.
+def beam_speech(x: np.ndarray, angles: np.ndarray, rate: int) -> np.ndarray:
+    """Энергия полосы речи в каждом луче.
 
-    raw — микрофоны до эха: самый громкий и похожий на опору луч и есть динамик.
-    Его не слушаем. Остальные лучи берутся уже по остатку, и чем сильнее луч
-    похож на опору, тем меньше его вес: это ещё музыка, а не внешняя речь.
-    Возвращает (оценки, индекс луча динамика или None).
+    Задержка дробная, как у звука, который потом уходит в детектор: иначе
+    шаги по 5° на 16 кГц схлопываются в один и тот же целый отсчёт.
+    Низ музыки в оценку не входит.
+    """
+    x = np.asarray(x, np.float32)
+    angles = np.asarray(angles, np.float64).reshape(-1)
+    if x.ndim != 2 or x.shape[0] < 8 or angles.size == 0:
+        return np.zeros(angles.size, np.float64)
+    # Выбор луча не требует 48 кГц: полоса речи уже ниже 4 кГц.
+    # Сам звук детектора по-прежнему собирается на частоте тракта.
+    if int(rate) >= 32000:
+        x = x[::3]
+        rate = int(rate) // 3
+    n, ch = x.shape
+    if n < 8:
+        return np.zeros(angles.size, np.float64)
+    pos = positions(ch)
+    rate = int(rate)
+    direction = np.stack((np.cos(angles), np.sin(angles)), axis=1)
+    delays = -direction @ pos.T / SPEED * float(rate)
+    delays = delays - delays.max(axis=1, keepdims=True)
+    times = np.arange(n, dtype=np.float32)
+    idx = times[None, None, :] + delays.astype(np.float32)[:, :, None]
+    i0 = np.floor(idx).astype(np.int32)
+    frac = (idx - i0).astype(np.float32)
+    valid = (i0 >= 0) & (i0 < n - 1)
+    i0c = np.clip(i0, 0, n - 1)
+    i1c = np.clip(i0 + 1, 0, n - 1)
+    chan = np.arange(ch, dtype=np.int32)[None, :, None]
+    y0 = x[i0c, chan]
+    y1 = x[i1c, chan]
+    y = np.where(valid, y0 * (1.0 - frac) + y1 * frac, np.float32(0.0))
+    mono = y.mean(axis=1)
+    window = np.hanning(n).astype(np.float32)
+    spec = np.fft.rfft(mono * window, axis=1)
+    freq = np.fft.rfftfreq(n, 1.0 / float(rate))
+    band = (freq >= 300.0) & (freq <= 3400.0)
+    energy = np.sum(np.abs(spec[:, band]) ** 2, axis=1)
+    # Щелчок — один отсчёт на тихий кадр, пик к среднему больше 12.
+    # Речь за 20 мс заполняет кадр, и этот вес её не трогает.
+    peak = np.max(np.abs(mono), axis=1)
+    rms = np.sqrt(np.mean(mono * mono, axis=1) + 1e-12)
+    crest = peak / rms
+    weight = np.where(crest > 12.0, np.clip((18.0 - crest) / 6.0, 0.0, 1.0), 1.0)
+    return (energy * weight).astype(np.float64)
+
+
+class TalkerSeek:
+    """Пока речи нет, микрофоны складываются кругом.
+
+    Речь — сектор, который громче дальней половины комнаты и длится дольше
+    щелчка. Тогда луч сразу смотрит на уже запомненный источник, если он
+    снова заговорил, иначе на грубую сторону, и за несколько кадров сужает
+    шаг вдвое, пока не останется около 5°. Направление запоминается, таких
+    азимутов не больше десяти. С опорой сравнивается рост над опорой:
+    музыка громкая со всех сторон сразу. Так же без опоры, на чистой речи.
+    """
+
+    ONSET = 1.7
+    QUIET_ONSET = 1.45
+    RELEASE = 1.20
+    SILENCE_S = 0.40
+    SPEECH_S = 0.12
+    FAST = 0.35
+    BASE = 0.01
+    MAX_KEEP = 10
+    MERGE_DEG = 25.0
+    MEMORY_KEEP = 0.85
+
+    def __init__(self):
+        self._coarse = np.deg2rad(np.arange(0, 360, 45, dtype=np.float64))
+        self.memory: list[float] = []
+        self.coarse_energy = np.ones(len(self._coarse), np.float64)
+        self.reset()
+
+    @property
+    def coarse(self) -> np.ndarray:
+        """Восемь сторон, по которым слышно, что речь вообще есть."""
+        return self._coarse
+
+    def reset(self) -> None:
+        """Стирает поиск и пол музыки. Запомненные азимуты остаются."""
+        self.base = None
+        self.azimuth = None
+        self.holding = False
+        self._phase = "idle"
+        self._center = None
+        self._step = 45.0
+        self._quiet = 0
+        self._ref = 0.0
+        self._ref_peak = 0.0
+        self._use_ref = False
+        self._run = 0
+        self._run_i = None
+        self._miss = 0
+        self._above = 0
+
+    @staticmethod
+    def _circ(a: int, b: int, n: int) -> int:
+        d = abs(int(a) - int(b)) % int(n)
+        return min(d, int(n) - d)
+
+    def _near(self, n: int) -> int:
+        """Полсектора речи: около 15° в обе стороны."""
+        return max(1, int(round(int(n) / 24.0)))
+
+    def _contrast(self, values: np.ndarray, center: int) -> float:
+        """Медиана сектора вокруг центра к медиане дальней половины комнаты.
+
+        Соседние лучи в медиану «остальных» не входят: при шаге 5° они
+        слышат того же человека, и речь тонет. Один горячий луч тоже не
+        проходит — у речи сектор шире щелчка.
+        """
+        n = len(values)
+        if n < 3:
+            return 1.0
+        near_r = self._near(n)
+        far_r = max(near_r + 1, int(round(n / 8.0)))
+        idx = np.arange(n)
+        dist = np.minimum((idx - int(center)) % n, (int(center) - idx) % n)
+        near = values[dist <= near_r]
+        far = values[dist > far_r]
+        near_m = float(np.median(near)) if near.size else 0.0
+        far_m = float(np.median(far)) if far.size else float(np.median(values))
+        return near_m / max(far_m, 1e-12)
+
+    def probe_angles(self) -> np.ndarray:
+        """Куда смотреть в этом кадре: грубые стороны, шаг уточнения и память."""
+        out = [float(a) % (2.0 * math.pi) for a in self._coarse]
+        extra: list[float] = []
+        if self._phase == "refine" and self._center is not None:
+            step = math.radians(self._step)
+            for k in (-1.0, -0.5, 0.5, 1.0):
+                extra.append((float(self._center) + k * step) % (2.0 * math.pi))
+        extra.extend(float(a) for a in self.memory)
+        for az in extra:
+            if all(abs(math.degrees(angle_diff(az, have))) > 2.0 for have in out):
+                out.append(az % (2.0 * math.pi))
+        return np.asarray(out, np.float64)
+
+    def remember(self, azimuth: float) -> None:
+        """Кладёт азимут в память. Близкий обновляет старый, лишние сверх десяти стираются."""
+        az = float(azimuth) % (2.0 * math.pi)
+        for i, old in enumerate(self.memory):
+            if abs(math.degrees(angle_diff(old, az))) <= self.MERGE_DEG:
+                self.memory.pop(i)
+                self.memory.append(az)
+                return
+        self.memory.append(az)
+        if len(self.memory) > self.MAX_KEEP:
+            self.memory.pop(0)
+
+    def _nearest(self, angles: np.ndarray, azimuth: float) -> int:
+        err = np.abs(np.arctan2(np.sin(angles - azimuth), np.cos(angles - azimuth)))
+        return int(np.argmin(err))
+
+    def _snap5(self, azimuth: float) -> float:
+        deg = round(math.degrees(float(azimuth)) / 5.0) * 5.0
+        return math.radians(deg % 360.0)
+
+    def _coarse_field(self, angles: np.ndarray, field: np.ndarray) -> np.ndarray:
+        out = np.zeros(len(self._coarse), np.float64)
+        for k, az in enumerate(self._coarse):
+            out[k] = float(field[self._nearest(angles, float(az))])
+        return out
+
+    def _begin(self, angles: np.ndarray, field: np.ndarray, coarse_field: np.ndarray) -> None:
+        """Первый кадр речи: знакомый азимут сразу, иначе грубая сторона."""
+        k = int(np.argmax(coarse_field))
+        best = float(coarse_field[k])
+        center = float(self._coarse[k])
+        step = 22.5
+        if self.memory and best > 0.0:
+            scored = []
+            for az in self.memory:
+                scored.append((float(field[self._nearest(angles, az)]), float(az)))
+            mv, ma = max(scored)
+            if mv >= self.MEMORY_KEEP * best:
+                center = ma
+                step = 10.0
+        self._center = center
+        self._step = step
+        self._phase = "refine"
+        self.azimuth = center
+        self._quiet = 0
+
+    def _approach(self, angles: np.ndarray, field: np.ndarray) -> None:
+        """Один шаг последовательного приближения: шаг угла делится пополам."""
+        limit = math.radians(self._step + 1.0)
+        cands = [
+            i for i in range(len(angles))
+            if abs(angle_diff(float(angles[i]), float(self._center))) <= limit
+        ]
+        if not cands:
+            cands = list(range(len(angles)))
+        best = max(
+            cands,
+            key=lambda i: (float(field[i]), -abs(angle_diff(float(angles[i]), float(self._center)))),
+        )
+        self._center = float(angles[best]) % (2.0 * math.pi)
+        self.azimuth = self._center
+        if self._step <= 6.0:
+            snapped = self._snap5(self._center)
+            self._center = snapped
+            self.azimuth = snapped
+            self.remember(snapped)
+            self._phase = "lock"
+        else:
+            self._step *= 0.5
+
+    def _to_idle(self) -> None:
+        self._phase = "idle"
+        self.azimuth = None
+        self._center = None
+        self._step = 45.0
+        self._quiet = 0
+        self._run = 0
+        self._run_i = None
+        self._miss = 0
+        self._above = 0
+
+    def step(self, angles: np.ndarray, energy: np.ndarray, n: int, rate: int,
+             ref_energy: float | None = None):
+        """Азимут луча или None, если кадр всенаправленный.
+
+        angles и energy — одна и та же сетка, которую отдал probe_angles.
+        ref_energy — полоса речи опоры. С ней громкость трека не выглядит речью.
+        """
+        angles = np.asarray(angles, np.float64).reshape(-1)
+        energy = np.asarray(energy, np.float64).reshape(-1)
+        n = int(n)
+        rate = max(int(rate), 1)
+        if energy.size == 0 or angles.size == 0 or energy.size != angles.size:
+            self.holding = False
+            self.azimuth = None
+            return None
+        use_ref = ref_energy is not None
+        coarse_e = self._coarse_field(angles, energy)
+        self.coarse_energy = coarse_e
+        if self.base is None or len(self.base) != len(self._coarse) or use_ref != self._use_ref:
+            self._ref = float(ref_energy or 0.0)
+            self._ref_peak = self._ref
+            if use_ref:
+                self.base = coarse_e / (self._ref + 1e-8)
+            else:
+                self.base = np.maximum(coarse_e, 1e-8)
+            self._to_idle()
+            self._use_ref = use_ref
+            self.holding = False
+            return None
+        if use_ref:
+            self._ref = (1.0 - self.FAST) * self._ref + self.FAST * float(ref_energy)
+            self._ref_peak = max(self._ref, 0.999 * self._ref_peak)
+            music = self._ref > 0.08 * max(self._ref_peak, 1e-12)
+            pred = np.empty(len(energy), np.float64)
+            for i, az in enumerate(angles):
+                pred[i] = float(self.base[self._nearest(self._coarse, float(az))]) * (self._ref + 1e-12)
+            field = energy / (pred + 1e-12)
+        else:
+            music = True
+            field = energy
+        coarse_field = self._coarse_field(angles, field)
+        best = int(np.argmax(coarse_field))
+        need = self.ONSET if use_ref else self.QUIET_ONSET
+        voice = bool((not use_ref or music) and self._contrast(coarse_field, best) >= need)
+        if voice:
+            self._miss = 0
+            if self._run_i is None or self._circ(best, self._run_i, len(coarse_field)) > self._near(len(coarse_field)):
+                self._run_i = best
+                self._run = 0
+            self._run += n
+        else:
+            self._miss += 1
+            if self._miss > 1:
+                self._run = 0
+                self._run_i = None
+        if self._phase == "idle":
+            if voice and self._run >= int(self.SPEECH_S * rate):
+                self._begin(angles, field, coarse_field)
+            else:
+                self.azimuth = None
+        elif self._phase == "refine":
+            if not voice and self._miss > 1:
+                self._to_idle()
+            else:
+                self._approach(angles, field)
+        else:
+            held = self._nearest(self._coarse, float(self._center))
+            live = self._contrast(coarse_field, held)
+            if use_ref:
+                live_ok = bool(music and live >= self.RELEASE and float(coarse_field[held]) >= self.RELEASE)
+            else:
+                live_ok = bool(live >= self.RELEASE)
+            # Один громкий кадр тишины таймер не обнуляет, одна дырка речи его не копит.
+            if live_ok:
+                self._above += 1
+                if self._above >= 3:
+                    self._quiet = 0
+            else:
+                self._above = 0
+                self._quiet += n
+                if self._quiet >= int(self.SILENCE_S * rate):
+                    if use_ref:
+                        self.base[held] = float(coarse_e[held]) / (self._ref + 1e-12)
+                    else:
+                        self.base[held] = float(coarse_e[held])
+                    self._to_idle()
+        self.holding = self._phase != "idle"
+        if self._phase == "idle" and music:
+            learned = coarse_e / (self._ref + 1e-12) if use_ref else coarse_e
+            self.base = (1.0 - self.BASE) * self.base + self.BASE * learned
+        return self.azimuth
+
+
+def external_energy(clean: np.ndarray, raw, ref, angles: np.ndarray, rate: int, hold=None, state=None):
+    """Энергия лучей и индекс луча динамика.
+
+    raw — микрофоны до эха: самый громкий луч и есть динамик. Куда смотреть,
+    пока ищем кодовое слово, решает TalkerSeek, не эта громкость: остаток
+    музыки всегда громче человека. Чем сильнее луч похож на опору, тем меньше
+    его вес. Возвращает (оценки, индекс луча динамика или None).
     """
     clean = np.asarray(clean, np.float32)
     angles = np.asarray(angles, np.float64).reshape(-1)
@@ -211,14 +528,6 @@ def external_energy(clean: np.ndarray, raw, ref, angles: np.ndarray, rate: int, 
             # Один громкий кадр речи не перетягивает «динамик» на человека.
             if float(raw_e[echo_i]) < 1.5 * float(raw_e[held]):
                 echo_i = held
-        # Корпус светит вперёд и назад. Глушим обе стороны оси динамика
-        # и соседние лучи: сбоку, где сидит человек, луч остаётся.
-        echo = float(angles[echo_i])
-        back = echo + math.pi
-        for i, az in enumerate(angles):
-            az = float(az)
-            if angle_diff(az, echo) <= math.radians(50.0) or angle_diff(az, back) <= math.radians(50.0):
-                scores[i] *= 0.02
     if state is not None and ref_loud and ref_v is not None:
         # Короткий кадр плохо похож на опору даже когда это эхо.
         # Накопление за доли секунды отличает отражение динамика от речи.

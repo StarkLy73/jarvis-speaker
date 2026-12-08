@@ -342,6 +342,7 @@ def main(argv=None):
     from .probe import Probe
     probe = Probe()
     probe.glance = hearing.glance
+    probe.detector_wav = hearing.trace.wav_bytes
     probe.start()
     edge = None
     feed = None

@@ -10,9 +10,9 @@ import numpy as np
 
 from .aec import MicBank
 from .confirm import confirm_pcm
-from .doa import estimate
+from .doa import TalkerSeek, estimate
 from .dsp import fractional_shift
-from .geom import angle_diff, arrival_delays, positions
+from .geom import angle_diff, arrival_delays, beam_angles, positions
 from .leds import GREEN, listen_pixels, track_pixels, wake_pixels
 from .pipeline import Hearing
 from .wake import LoudWake
@@ -87,6 +87,92 @@ def check_leds():
     track = track_pixels(0.4)
     _check(any(p[1] > 0 and p[0] == 0 for p in track), "слежение оставляет зелёный сектор")
     _check(track_pixels(0.4) != [GREEN] * 12, "горит сектор, а не всё кольцо")
+
+
+def _feed(seek, peak, n, rate, frames, ref=None, sector=True, gain=1.0):
+    """Кормит ищущий луч ровной энергией. peak — градусы сектора или None."""
+    last = None
+    for _ in range(int(frames)):
+        ang = seek.probe_angles()
+        e = np.ones(len(ang), np.float64) * float(gain)
+        if peak is not None:
+            for i, az in enumerate(ang):
+                d = abs(math.degrees(angle_diff(float(az), math.radians(peak))))
+                if sector and d <= 55.0:
+                    e[i] = 3.0
+                if sector and d <= 12.0:
+                    e[i] = 6.0
+                elif not sector and d <= 8.0:
+                    e[i] = 8.0
+        last = seek.step(ang, e, n, rate, ref)
+    return last
+
+
+def check_beams():
+    """Шаг 5° даёт 72 луча, и на 16 кГц соседние не повторяют одну задержку."""
+    angles = beam_angles()
+    _check(len(angles) == 72, f"72 направления, сейчас {len(angles)}")
+    pos = positions(4)
+    keys = set()
+    for az in angles:
+        delay = arrival_delays(pos, float(az), 16000)
+        delay = delay - float(delay.max())
+        keys.add(tuple(np.round(delay * 4.0).astype(int)))
+    _check(len(keys) == 72, f"на 16 кГц все лучи различны, сейчас {len(keys)}")
+
+
+def _deg(az) -> float | None:
+    if az is None:
+        return None
+    return float(math.degrees(az) % 360.0)
+
+
+def check_seek():
+    """Без речи круг. Сектор дольше щелчка запоминается и в следующий раз берётся сразу.
+
+    Громкость трека вместе с опорой речь не имитирует. Один горячий луч — стук.
+    Разных азимутов помнится не больше десяти.
+    """
+    seek = TalkerSeek()
+    rate = 16000
+    n = 320
+    got = _feed(seek, None, n, rate, int(0.3 * rate / n))
+    _check(got is None and not seek.holding, "тишина остаётся кругом")
+    _feed(seek, 90.0, n, rate, int(0.5 * rate / n), sector=False)
+    _check(not seek.holding and not seek.memory, "долгий стук в одном луче не запоминается")
+    got = _feed(seek, 40.0, n, rate, 2)
+    _check(got is None and not seek.holding, "два кадра речи ещё не направляют луч")
+    got = _feed(seek, 40.0, n, rate, int(0.30 * rate / n))
+    err = 180.0 if got is None else abs(math.degrees(angle_diff(got, math.radians(40.0))))
+    _check(seek.holding and err <= 10.0, f"сектор 40° берётся последовательным шагом (сейчас {_deg(got)})")
+    _check(len(seek.memory) == 1, f"направление записано, сейчас {len(seek.memory)}")
+    saved = _deg(seek.memory[0])
+    got = _feed(seek, None, n, rate, 1)
+    _check(got is not None and seek.holding, "пауза в один кадр не отпускает луч")
+    got = _feed(seek, None, n, rate, int(0.5 * rate / n))
+    _check(got is None and not seek.holding and len(seek.memory) == 1, "после молчания снова круг, память на месте")
+    got = _feed(seek, 40.0, n, rate, int(0.16 * rate / n))
+    err = 180.0 if got is None else abs(math.degrees(angle_diff(got, math.radians(saved))))
+    _check(seek.holding and err <= 10.0, f"повторная речь сразу смотрит в память (сейчас {_deg(got)}, память {saved})")
+    _feed(seek, None, n, rate, int(0.5 * rate / n))
+    _feed(seek, 200.0, n, rate, int(0.30 * rate / n))
+    _check(len(seek.memory) == 2, f"второй источник добавлен, сейчас {[_deg(a) for a in seek.memory]}")
+    fresh = TalkerSeek()
+    for i in range(12):
+        fresh.remember(math.radians((i * 32) % 360))
+    kept = [int(round(_deg(a) or 0)) % 360 for a in fresh.memory]
+    _check(len(fresh.memory) == 10 and 0 not in kept and 32 not in kept,
+           f"память не длиннее десяти и забывает старые, сейчас {kept}")
+    seek = TalkerSeek()
+    for i in range(int(3.0 * rate / n)):
+        level = 1.0 + 0.8 * math.sin(i / 8.0)
+        _feed(seek, None, n, rate, 1, ref=10.0 * level, gain=level)
+    _check(not seek.holding, "громкость трека не притягивает луч")
+    got = _feed(seek, 80.0, n, rate, int(0.30 * rate / n), ref=10.0)
+    err = 180.0 if got is None else abs(math.degrees(angle_diff(got, math.radians(80.0))))
+    _check(seek.holding and err <= 10.0, f"голос поверх опоры берёт свой луч (сейчас {_deg(got)})")
+    got = _feed(seek, None, n, rate, int(0.5 * rate / n), ref=10.0)
+    _check(got is None and not seek.holding, "голос замолчал, при музыке снова круг")
 
 
 def check_pipeline():
@@ -629,6 +715,8 @@ def main():
     check_delay()
     check_paths()
     check_refine()
+    check_beams()
+    check_seek()
     check_pipeline()
     print("самопроверка пройдена")
     return 0

@@ -30,8 +30,15 @@ def positions(channels: int = 4) -> np.ndarray:
 
 
 def beam_angles() -> np.ndarray:
-    """Широкие лучи, шаг 45°."""
-    return np.deg2rad(np.arange(0, 360, 45, dtype=np.float64))
+    """Лучи по кругу.
+
+    Пока играет музыка, слух считает на 16 кГц. Линейная задержка между
+    отсчётами различает на этой решётке 72 направления: шаг 5°. Мельче
+    соседние углы сдвигают микрофоны меньше чем на четверть отсчёта и
+    звучат как один луч. В тишине плата идёт на 48 кГц и различила бы
+    около 180, но сетка одна на оба режима.
+    """
+    return np.deg2rad(np.arange(0, 360, 5, dtype=np.float64))
 
 
 def arrival_delays(pos: np.ndarray, azimuth: float, rate: int) -> np.ndarray:
