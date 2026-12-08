@@ -56,6 +56,11 @@ class EchoFilter:
         self._lost = 0
         self.recovered = False
         self._warm = 0
+        self.dprev = np.zeros(self.n, np.float32)
+        self.Cxx = np.full(b, 1e-8, np.float32)
+        self.Cdd = np.full(b, 1e-8, np.float32)
+        self.Cxd = np.zeros(b, np.complex64)
+        self._coh_frames = 0
 
     def park(self) -> None:
         """Опора замолчала или оборвалась: спектры сбросить, импульс комнаты оставить.
@@ -70,6 +75,7 @@ class EchoFilter:
         self._dt_hold = 0
         self._dt_arm = 0
         self._warm = self.K
+        self.dprev[:] = 0
 
     def process(self, d: np.ndarray, x: np.ndarray, adapt: bool = True):
         """Блок микрофона и опоры → (остаток, оценка эха, была ли опора)."""
@@ -77,6 +83,8 @@ class EchoFilter:
         rate = self.rate
         d = np.asarray(d, np.float32).reshape(-1)
         x = np.asarray(x, np.float32).reshape(-1)
+        prev_d = self.dprev
+        self.dprev = d.copy()
         blk = np.concatenate([self.xprev, x])
         self.xprev = x.copy()
         self.X[1:] = self.X[:-1]
@@ -150,9 +158,28 @@ class EchoFilter:
         self.Pey = min(self.Pyy, max(0.02 * self.Pyy, self.Pey))
         self.leak = self.Pey / self.Pyy
         px = np.sum(self.X.real ** 2 + self.X.imag ** 2, axis=0).astype(np.float32)
-        floor = np.float32(1e-3 * (float(px.max()) + 1e-8))
+        peak = float(px.max()) + 1e-8
+        # Громкий низ закрывает шаг на всём, что тише его на 30 дБ.
+        # Гармоника гитары часто именно там, поэтому для неё порог ниже.
+        floor = np.float32(1e-3 * peak)
         alive = px > floor
+        present = px > np.float32(1e-5 * peak)
         px = np.maximum(px, floor)
+        spec_d = np.fft.rfft(np.concatenate([prev_d, d])).astype(np.complex64)
+        xr = self.X[0]
+        ca = np.float32(0.25)
+        self.Cxx = (1 - ca) * self.Cxx + ca * (xr.real ** 2 + xr.imag ** 2)
+        self.Cdd = (1 - ca) * self.Cdd + ca * (spec_d.real ** 2 + spec_d.imag ** 2)
+        self.Cxd = ((1 - ca) * self.Cxd + ca * (xr * np.conj(spec_d))).astype(np.complex64)
+        coh = (self.Cxd.real ** 2 + self.Cxd.imag ** 2) / (self.Cxx * self.Cdd + np.float32(1e-12))
+        coh = np.clip(coh, 0.0, 1.0).astype(np.float32)
+        self._coh_frames = min(self._coh_frames + 1, 8)
+        trust = np.float32(self._coh_frames / 8.0)
+        # Большой остаток при маленькой оценке — бин ещё не вычтен.
+        ratio = e2 / (y2 + np.float32(1e-9))
+        still = np.clip((ratio - np.float32(0.05)) / np.float32(0.2), 0.0, 1.0).astype(np.float32)
+        # Совпадение с опорой в квадрате: чужая речь совпадает слабо и шаг не разгоняет.
+        boost = (np.float32(0.75) * trust * coh * coh * still).astype(np.float32)
         if self.Sff < 0.5 * self.Sdd and self.ref_seen > 0.2:
             self.adapted = True
         if self.adapted and self.Sff < 0.15 * self.Sdd:
@@ -163,6 +190,9 @@ class EchoFilter:
         else:
             mu = np.full(n + 1, self.MU_FAST, np.float32)
         mu = np.where(alive, mu, np.float32(0.0))
+        # Гармоника, которая ещё слышна и совпадает с опорой, доучивается сама,
+        # даже если по всему кадру подавление уже хорошее.
+        mu = np.maximum(mu, np.where(present, boost, np.float32(0.0)))
         g = np.fft.irfft((mu / px)[None, :] * np.conj(self.X) * err[None, :], axis=1)
         g[:, n:] = 0
         self.W += np.fft.rfft(g, axis=1).astype(np.complex64)
@@ -329,6 +359,11 @@ class MicBank:
             flt._lost = 0
             flt.recovered = False
             flt._warm = 0
+            flt.dprev[:] = 0
+            flt.Cxx[:] = np.float32(1e-8)
+            flt.Cdd[:] = np.float32(1e-8)
+            flt.Cxd[:] = 0
+            flt._coh_frames = 0
 
     def drop_room(self) -> None:
         """Новая задержка: запомненную комнату не возвращать поверх другого сдвига."""

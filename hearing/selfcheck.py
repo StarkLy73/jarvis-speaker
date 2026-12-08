@@ -372,6 +372,84 @@ def check_aec_recovers():
     _check(np.allclose(flt2.Wf, good2), "после провалов громкости комната вернулась")
 
 
+def _band_db(mic: np.ndarray, out: np.ndarray, rate: int, f0: float, f1: float) -> float:
+    """Подавление в полосе на последней секунде, в децибелах."""
+    n = rate
+    w = np.hanning(n).astype(np.float32)
+    spec_m = np.abs(np.fft.rfft(mic[-n:] * w)) ** 2
+    spec_o = np.abs(np.fft.rfft(out[-n:] * w)) ** 2
+    freqs = np.fft.rfftfreq(n, 1 / rate)
+    sel = (freqs >= f0) & (freqs < f1)
+    return 10 * math.log10((float(spec_m[sel].sum()) + 1e-12) / (float(spec_o[sel].sum()) + 1e-12))
+
+
+def check_aec_guitar():
+    """Громкий низ не оставляет гармоники гитары в остатке."""
+    rate = 16000
+    n = rate * 4
+    rng = np.random.default_rng(11)
+    bass = rng.normal(0, 1, n).astype(np.float32)
+    a = math.exp(-2 * math.pi * 120.0 / rate)
+    for i in range(1, n):
+        bass[i] = a * bass[i - 1] + (1 - a) * bass[i]
+    bass /= np.std(bass) + 1e-9
+    t = np.arange(n) / rate
+    harm = np.zeros(n, np.float32)
+    for k, amp in enumerate((1.0, 0.8, 0.7, 0.55, 0.4, 0.3, 0.22, 0.15), start=1):
+        harm += np.float32(amp) * np.sin(2 * math.pi * 196.0 * k * t)
+    harm *= (0.5 + 0.5 * np.sin(2 * math.pi * 8 * t)) ** 2
+    harm /= np.std(harm) + 1e-9
+    ref = (bass + 0.35 * harm).astype(np.float32)
+    ref *= np.float32(0.2 / (np.max(np.abs(ref)) + 1e-9))
+    delay = 80
+    mic = np.zeros((n, 1), np.float32)
+    mic[delay:, 0] = 0.65 * ref[:-delay]
+    bank = MicBank(1, rate, 160)
+    hop = bank.n
+    out = []
+    for i in range(0, n - hop + 1, hop):
+        out.append(bank.process(mic[i:i + hop], ref[i:i + hop], adapt=True))
+    y = np.concatenate(out, axis=0)[:, 0]
+    m = mic[:len(y), 0]
+    low = _band_db(m, y, rate, 80, 300)
+    gtr = _band_db(m, y, rate, 1500, 4500)
+    hi = _band_db(m, y, rate, 4500, 7500)
+    _check(low > 18.0, f"низ при гитаре ослаб ({low:.1f} дБ)")
+    _check(gtr > 18.0, f"полоса гитары ослабла ({gtr:.1f} дБ)")
+    _check(hi > 10.0, f"верхние гармоники ослабли ({hi:.1f} дБ)")
+
+
+def check_post_follows_music():
+    """Остаток, который только по громкости повторяет опору, становится тише. Всплеск громче музыки — нет."""
+    from .refine import PostFilter
+
+    rate = 16000
+    rng = np.random.default_rng(3)
+    n = rate * 4
+    ref = rng.normal(0, 0.08, n).astype(np.float32)
+    kernel = np.ones(160, np.float32) / 160.0
+    env = np.sqrt(np.convolve(ref * ref, kernel, mode="same") + 1e-8)
+    mic = (rng.normal(0, 1, n).astype(np.float32) * env * 2.5).astype(np.float32)
+    post = PostFilter()
+    hop = 320
+    parts = [post.feed(mic[i:i + hop], ref[i:i + hop]) for i in range(0, n - hop, hop)]
+    y = np.concatenate(parts)
+    tail = slice(-rate, None)
+    before = float(np.mean(mic[-len(y):][tail] ** 2)) + 1e-12
+    after = float(np.mean(y[tail] ** 2)) + 1e-12
+    db = 10 * math.log10(before / after)
+    _check(db > 6.0, f"музыкальный остаток ослаб ({db:.1f} дБ)")
+    burst = mic.copy()
+    burst[-rate // 2:] += rng.normal(0, 0.6, rate // 2).astype(np.float32)
+    post2 = PostFilter()
+    parts = [post2.feed(burst[i:i + hop], ref[i:i + hop]) for i in range(0, n - hop, hop)]
+    y2 = np.concatenate(parts)
+    src = burst[-len(y2):][-rate // 2:]
+    got = y2[-rate // 2:]
+    keep = 10 * math.log10((float(np.mean(src ** 2)) + 1e-12) / (float(np.mean(got ** 2)) + 1e-12))
+    _check(keep < 6.0, f"громкий всплеск не выеден ({keep:.1f} дБ)")
+
+
 def check_stall_keeps_room():
     """Отставшие кадры выбрасываются, задержка и веса комнаты остаются."""
     import queue
@@ -542,6 +620,8 @@ def main():
     check_aec()
     check_aec_survives_gap()
     check_aec_recovers()
+    check_aec_guitar()
+    check_post_follows_music()
     check_stall_keeps_room()
     check_ref_keeps_bytes()
     check_ref_fifo_keeps_tail()

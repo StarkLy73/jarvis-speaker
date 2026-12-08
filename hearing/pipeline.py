@@ -183,6 +183,10 @@ class Hearing:
         self._adapt_skip = 0
         self._erle_bad = 0
         self._erle_live = None
+        self._wake_db = None
+        self._wake_hold = 0.0
+        self._wake_ref_e = 1e-9
+        self._wake_sig_e = 1e-9
         if self.leds_on:
             self.ring_hw.show_listen()
 
@@ -306,6 +310,11 @@ class Hearing:
     def _switch(self, echo: bool) -> None:
         if self._echo and not echo:
             self.trace.note_erle(None)
+            self.trace.note_wake(None)
+            self._wake_db = None
+            self._wake_hold = 0.0
+            self._wake_ref_e = 1e-9
+            self._wake_sig_e = 1e-9
         self._echo = bool(echo)
         self.proc_rate = OUT_RATE if self._echo else CAPTURE_RATE
         self.ema = None
@@ -450,11 +459,13 @@ class Hearing:
                 if self._side_hold is not None:
                     where += " держу"
                 driver = "—" if self._echo_deg is None else f"{self._echo_deg:.0f}°"
+                wake = "—" if self._wake_db is None else f"{self._wake_db:.1f} дБ"
                 log.info(
-                    "Эхо: задержка %d мс, музыка тише на %.1f дБ%s, луч %s, динамик %s, "
-                    "похожесть %.2f, детектору +%.0f дБ",
+                    "Эхо: задержка %d мс, фильтр %.1f дБ, детектор тише опоры на %s%s, "
+                    "луч %s, динамик %s, похожесть %.2f, детектору +%.0f дБ",
                     int(self.align.lag * 1000 / OUT_RATE),
                     mic_db - out_db,
+                    wake,
                     ", двойной разговор" if talk else "",
                     where, driver, self._beam_c,
                     self.wake_boost.gain_db,
@@ -775,16 +786,23 @@ class Hearing:
                 else:
                     ref = np.pad(ref, (len(heard_m) - len(ref), 0))
                 heard_m = self.post.feed(heard_m, ref)
-            # Пока музыка в микрофоне ещё не стала тише, детектор её не слышит.
-            # Иначе остаток поднимается к уровню слова и колонка уходит в «слушаю»
-            # без настоящего кодового слова.
+                self._wake_against_ref(heard_m, ref)
+            # Страница слышит тот же подъём, что и детектор. Считается один раз:
+            # второй проход сдвинул бы усиление.
+            raised = self.wake_boost.apply(heard_m) if len(heard_m) else heard_m
+            if len(raised):
+                self.ear_heard = pcm16(raised).tobytes()
+            # Пока весь тракт ещё не приглушил музыку, детектор её не слышит:
+            # подъём до уровня слова принял бы остаток за кодовое слово.
+            # Держим уже открытый тракт, когда слово на секунду делает кадр громче.
             live = erle_db(self.bank)
             talk = any(flt.double_talk for flt in self.bank.filters)
-            if self._erle_hold < 6.0 or (not talk and (live is None or live < 4.0)):
+            linear_ok = self._erle_hold >= 6.0 and (talk or (live is not None and live >= 4.0))
+            if not linear_ok and self._wake_hold < 20.0:
                 out = np.zeros_like(heard_m)
                 floor = None
             else:
-                out = self.wake_boost.apply(heard_m)
+                out = raised
                 gate = float(self.detector.threshold(self.word) if self.word else self.detector.threshold())
                 floor = min(self.scout, gate)
         else:
@@ -1000,6 +1018,32 @@ class Hearing:
             db = erle_db(self.bank)
             if db is not None:
                 self.trace.note_erle(db)
+            self.trace.note_wake(self._wake_db)
+
+    def _wake_against_ref(self, heard: np.ndarray, ref: np.ndarray) -> None:
+        """Насколько луч после постфильтра тише опоры. Подъём к уровню слова сюда не входит."""
+        heard = np.asarray(heard, np.float32).reshape(-1)
+        ref = np.asarray(ref, np.float32).reshape(-1)
+        n = len(heard)
+        if n == 0:
+            return
+        if len(ref) >= n:
+            ref = ref[-n:]
+        else:
+            ref = np.pad(ref, (n - len(ref), 0))
+        a = 0.25
+        self._wake_ref_e = (1 - a) * self._wake_ref_e + a * float(np.dot(ref, ref))
+        self._wake_sig_e = (1 - a) * self._wake_sig_e + a * float(np.dot(heard, heard))
+        if self._wake_ref_e <= 1e-8:
+            self._wake_db = None
+            return
+        self._wake_db = 10.0 * math.log10(self._wake_ref_e / max(self._wake_sig_e, 1e-12))
+        if self._wake_hold <= 0.0:
+            self._wake_hold = self._wake_db
+        elif self._wake_db >= self._wake_hold:
+            self._wake_hold += 0.35 * (self._wake_db - self._wake_hold)
+        else:
+            self._wake_hold += 0.02 * (self._wake_db - self._wake_hold)
 
     def _note_decision(self, kind, score, azimuth_deg, coarse_deg=None,
                        compute_s: float = 0.0, was=None, frames=()):
@@ -1056,6 +1100,7 @@ class Hearing:
             "lag_ms": lag_ms,
             "lag_ready": bool(self.align.ready),
             "erle_db": None if erle is None else round(erle, 1),
+            "wake_db": None if self._wake_db is None else round(float(self._wake_db), 1),
             "boost_db": round(float(self.wake_boost.gain_db), 1),
             "norm_db": round(float(self.norm.gain_db), 1),
             "rate": int(self.proc_rate),

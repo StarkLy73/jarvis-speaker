@@ -12,6 +12,7 @@ import math
 import os
 import queue
 import select
+import struct
 import subprocess
 import sys
 import threading
@@ -29,6 +30,10 @@ from .refine import scout_from_env
 log = logging.getLogger("hearing.run")
 
 DEVICE = "hw:seeed4micvoicec,0"
+# Пока лежит этот файл, слух пишет микрофоны и опору, которые сам видит.
+CAPTURE_FLAG = "/tmp/jarvis-capture"
+CAPTURE_DIR = "/tmp/jarvis-capture-wav"
+CAPTURE_S = 600.0
 
 
 def _ref_path() -> str:
@@ -183,6 +188,83 @@ class _Mic:
         self._thread.join(timeout=2)
 
 
+def _wav_stream(path: str, channels: int, rate: int):
+    """Поток s16 с заголовком «длина неизвестна»: файл можно забрать, не дожидаясь конца."""
+    f = open(path, "wb")
+    f.write(
+        b"RIFF" + struct.pack("<I", 0xFFFFFFFF)
+        + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, channels, rate, rate * channels * 2, channels * 2, 16)
+        + b"data" + struct.pack("<I", 0xFFFFFFFF - 36)
+    )
+    return f
+
+
+class FrameDump:
+    """Четыре микрофона и опора кадр в кадр, пока лежит флаг захвата."""
+
+    def __init__(self, rate: int = RATE):
+        self.rate = int(rate)
+        self._mics = None
+        self._ref = None
+        self._n = 0
+        self._t0 = 0.0
+        self._tick = 0
+
+    def offer(self, samples: np.ndarray, ref) -> None:
+        """Кладёт очередной кадр, если захват включён. На звуковой тракт не влияет."""
+        self._tick += 1
+        if self._mics is None:
+            if self._tick % 25 != 0 or not os.path.exists(CAPTURE_FLAG):
+                return
+            try:
+                os.makedirs(CAPTURE_DIR, exist_ok=True)
+                self._mics = _wav_stream(os.path.join(CAPTURE_DIR, "mics.wav"), 4, self.rate)
+                self._ref = _wav_stream(os.path.join(CAPTURE_DIR, "ref.wav"), 1, self.rate)
+            except OSError as exc:
+                log.warning("Захват не открылся: %s", exc)
+                self.close()
+                return
+            self._n = 0
+            self._t0 = time.monotonic()
+            log.info("Пишу микрофоны и опору в %s, до %.0f с", CAPTURE_DIR, CAPTURE_S)
+        mic16 = np.clip(np.asarray(samples, np.float32), -1.0, 1.0)
+        mic16 = (mic16 * 32767.0).astype("<i2")
+        if ref is None:
+            ref16 = np.zeros(len(samples), np.dtype("<i2"))
+        else:
+            got = np.asarray(ref, np.float32).reshape(-1)
+            if len(got) < len(samples):
+                got = np.pad(got, (len(samples) - len(got), 0))
+            ref16 = np.clip(got[:len(samples)], -1.0, 1.0)
+            ref16 = (ref16 * 32767.0).astype("<i2")
+        try:
+            self._mics.write(mic16.tobytes())
+            self._ref.write(ref16.tobytes())
+        except OSError as exc:
+            log.warning("Захват оборвался: %s", exc)
+            self.close()
+            return
+        self._n += len(samples)
+        if self._n % (self.rate // 2) < len(samples):
+            self._mics.flush()
+            self._ref.flush()
+        if time.monotonic() - self._t0 >= CAPTURE_S or not os.path.exists(CAPTURE_FLAG):
+            log.info("Захват закрыт, %.1f с", self._n / self.rate)
+            self.close()
+
+    def close(self) -> None:
+        """Закрывает оба файла. Повторный вызов ничего не делает."""
+        for handle in (self._mics, self._ref):
+            if handle is not None:
+                try:
+                    handle.flush()
+                    handle.close()
+                except OSError:
+                    pass
+        self._mics = None
+        self._ref = None
+
+
 def _pin(spec: str) -> None:
     if not spec or not hasattr(os, "sched_setaffinity"):
         return
@@ -256,6 +338,7 @@ def main(argv=None):
         wav.setsampwidth(2)
         wav.setframerate(16000)
     speaker = SpeakerRef("" if col.aec is False else _ref_path())
+    dump = FrameDump(RATE)
     from .probe import Probe
     probe = Probe()
     probe.glance = hearing.glance
@@ -297,6 +380,7 @@ def main(argv=None):
                 speaker.skip(lost * CHUNK)
             t_push = time.monotonic()
             ref = speaker.take(len(samples))
+            dump.offer(samples, ref)
             step = hearing.push(samples, ref)
             stalled = (time.monotonic() - t_push) >= STALL_S
             probe.push("mic", hearing.ear_mic)
@@ -345,6 +429,7 @@ def main(argv=None):
         log.info("Стоп")
     finally:
         probe.close()
+        dump.close()
         speaker.close()
         if mic is not None:
             mic.close()

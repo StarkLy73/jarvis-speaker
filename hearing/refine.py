@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections import deque
 
 import numpy as np
 
@@ -100,6 +101,31 @@ def align_reference(beam: np.ndarray, ref: np.ndarray, max_lag: int = 800):
     return aligned[:n], best_lag, best
 
 
+def _band_gain(ratios: deque, voice_m: float, voice_r: float, floor: float) -> float:
+    """Ослабление всей полосы речи по громкости опоры.
+
+    После линейного фильтра гитара уже не совпадает с опорой по фазе, но её
+    громкость за опорой повторяется. Берём нижнюю треть отношения энергий:
+    всплеск слова выше этой трети и почти не ослабляется.
+    """
+    if len(ratios) >= 20:
+        beta = float(np.percentile(ratios, 30))
+    else:
+        beta = None
+    if voice_r > 1e-8:
+        ratio = voice_m / voice_r
+        # Слово громче уже выученной музыки в историю не кладём, иначе оценка
+        # эха подтянется к голосу и следующий кадр его съест.
+        if beta is None or ratio < beta * 3.0:
+            ratios.append(ratio)
+    if len(ratios) < 20:
+        return 1.0
+    beta = float(np.percentile(ratios, 30))
+    pred = 1.5 * beta * voice_r
+    power = (voice_m - pred) / (voice_m + 1e-12)
+    return math.sqrt(max(floor * floor, min(1.0, power)))
+
+
 def classical_res(beam: np.ndarray, ref: np.ndarray, over: float = 1.0, floor: float = 0.126) -> np.ndarray:
     """Спектральный постфильтр остатка. Пол не даёт выесть тихое слово."""
     beam = np.asarray(beam, np.float32).reshape(-1)
@@ -121,6 +147,7 @@ def classical_res(beam: np.ndarray, ref: np.ndarray, over: float = 1.0, floor: f
     weight = np.zeros(n + nfft, np.float32)
     buf_b = np.zeros(nfft, np.float32)
     buf_r = np.zeros(nfft, np.float32)
+    ratios: deque[float] = deque(maxlen=200)
     frames = 1 + max(0, (n - hop) // hop)
     for i in range(frames):
         start = i * hop
@@ -159,6 +186,9 @@ def classical_res(beam: np.ndarray, ref: np.ndarray, over: float = 1.0, floor: f
         power_gain = (py - over * residual) / (py + 1e-8)
         gain = np.sqrt(np.clip(power_gain, floor * floor, 1.0)).astype(np.float32)
         gain *= voice_band
+        voice_m = float(np.sum(pb * voice_band)) + 1e-12
+        voice_r = float(np.sum(pr * voice_band)) + 1e-12
+        gain *= np.float32(_band_gain(ratios, voice_m, voice_r, floor))
         restored = np.fft.irfft(spec_b * gain, n=nfft).astype(np.float32)
         out[start:start + nfft] += restored * window
         weight[start:start + nfft] += window * window
@@ -192,6 +222,7 @@ class PostFilter:
         self.wsum = np.zeros(self.nfft, np.float32)
         self.hold_b = np.zeros(0, np.float32)
         self.hold_r = np.zeros(0, np.float32)
+        self._ratios: deque[float] = deque(maxlen=200)
 
     def reset(self) -> None:
         """Собирает фильтр заново с теми же запасом и полом."""
@@ -245,6 +276,9 @@ class PostFilter:
             power = (self.py - self.over * residual) / (self.py + 1e-8)
             gain = np.sqrt(np.clip(power, self.floor * self.floor, 1.0)).astype(np.float32)
             gain = gain * self.voice
+            voice_m = float(np.sum(pb * self.voice)) + 1e-12
+            voice_r = float(np.sum(pr * self.voice)) + 1e-12
+            gain = gain * np.float32(_band_gain(self._ratios, voice_m, voice_r, self.floor))
         restored = np.fft.irfft(spec_b * gain, n=nfft).astype(np.float32) * self.window
         self.acc += restored
         self.wsum += self.window * self.window
