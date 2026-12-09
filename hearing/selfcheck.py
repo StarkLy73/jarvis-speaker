@@ -132,7 +132,8 @@ def check_leds():
     _check(track_pixels(0.4) != [GREEN] * 12, "горит сектор, а не всё кольцо")
 
 
-def _feed(seek, peak, n, rate, frames, ref=None, sector=True, gain=1.0):
+def _feed(seek, peak, n, rate, frames, ref=None, sector=True, gain=1.0, speech=False,
+          require_speech=False):
     """Кормит ищущий луч ровной энергией. peak — градусы сектора или None."""
     last = None
     for _ in range(int(frames)):
@@ -147,7 +148,7 @@ def _feed(seek, peak, n, rate, frames, ref=None, sector=True, gain=1.0):
                     e[i] = 6.0
                 elif not sector and d <= 8.0:
                     e[i] = 8.0
-        last = seek.step(ang, e, n, rate, ref)
+        last = seek.step(ang, e, n, rate, ref, speech=speech, require_speech=require_speech)
     return last
 
 
@@ -185,6 +186,38 @@ def check_seek():
     _check(not seek.holding and not seek.memory, "долгий стук в одном луче не запоминается")
     got = _feed(seek, 40.0, n, rate, 2)
     _check(got is None and not seek.holding, "два кадра речи ещё не направляют луч")
+    fast = TalkerSeek()
+    _feed(fast, None, n, rate, 2)
+    got = _feed(fast, 40.0, n, rate, 1, speech=True)
+    err = 180.0 if got is None else abs(math.degrees(angle_diff(got, math.radians(40.0))))
+    _check(fast.holding and err <= 50.0, f"речь направляет луч с первого кадра (сейчас {_deg(got)})")
+    walk = TalkerSeek()
+    _feed(walk, None, n, rate, 2)
+    _feed(walk, 30.0, n, rate, 1, speech=True)
+    start = _deg(walk.azimuth)
+    _feed(walk, 30.0, n, rate, int(1.0 * rate / n), speech=True)
+    end = _deg(walk.azimuth)
+    start_err = 180.0 if start is None else abs(math.degrees(angle_diff(math.radians(start), math.radians(30.0))))
+    end_err = 180.0 if walk.azimuth is None else abs(math.degrees(angle_diff(walk.azimuth, math.radians(30.0))))
+    _check(end_err <= 10.0 and end_err <= start_err, f"долгая речь уточняет луч к 30° ({start} → {end})")
+    held = walk.azimuth
+    ang = walk.probe_angles()
+    far = np.ones(len(ang), np.float64)
+    for i, az in enumerate(ang):
+        if abs(math.degrees(angle_diff(float(az), math.radians(200.0)))) <= 25.0:
+            far[i] = 8.0
+    walk.step(ang, far, n, rate, None, speech=True)
+    jump = 180.0 if walk.azimuth is None else abs(math.degrees(angle_diff(walk.azimuth, held)))
+    _check(jump <= 15.0, f"другая сторона во время речи луч не перебрасывает (сдвиг {jump:.0f}°)")
+    flat = TalkerSeek()
+    _feed(flat, None, n, rate, 4, speech=True)
+    _check(not flat.holding, "речь без стороны оставляет круг")
+    room = TalkerSeek()
+    _feed(room, None, n, rate, 2)
+    _feed(room, 40.0, n, rate, int(0.6 * rate / n), require_speech=True)
+    _check(not room.holding, "без речи круг и в тишине, и при эхе")
+    _feed(room, 40.0, n, rate, 3, speech=True, require_speech=True)
+    _check(room.holding, "речь открывает направление без эха")
     got = _feed(seek, 40.0, n, rate, int(0.30 * rate / n))
     err = 180.0 if got is None else abs(math.degrees(angle_diff(got, math.radians(40.0))))
     _check(seek.holding and err <= 10.0, f"сектор 40° берётся последовательным шагом (сейчас {_deg(got)})")
@@ -312,6 +345,38 @@ def check_post_once():
     for _ in range(frames):
         ear.push(frame, ref, playing=True)
     _check(calls["n"] == frames, f"постфильтр один раз на кадр, сейчас {calls['n']}")
+    ear.close()
+
+
+def check_same_audio():
+    """VAD и детектор слова получают один кадр после нормализации."""
+    from .dsp import pcm16
+
+    ear = Hearing(loud=True, leds=False)
+    seen = {}
+
+    def vad(mono, ref=None, rate=16000, toward_speaker=False, raw=None):
+        seen["vad"] = np.asarray(mono, np.float32).reshape(-1).copy()
+        return False
+
+    def det(pcm, floor=None):
+        seen["det"] = np.asarray(pcm).reshape(-1).copy()
+        return False
+
+    ear.speech.feed = vad
+    ear.detector.feed = det
+    rng = np.random.default_rng(4)
+    frame = rng.normal(0, 0.02, (960, 4)).astype(np.float32)
+    ref = rng.normal(0, 0.05, 960).astype(np.float32)
+    for _ in range(6):
+        ear.push(frame)
+    _check("vad" in seen and "det" in seen and len(seen["vad"]) > 0, "в тишине оба модели получают кадр")
+    _check(np.array_equal(pcm16(seen["vad"]), seen["det"]), "в тишине это один и тот же сигнал")
+    seen.clear()
+    for _ in range(6):
+        ear.push(frame, ref, playing=True)
+    _check("vad" in seen and "det" in seen and len(seen["vad"]) > 0, "при звуке оба модели получают кадр")
+    _check(np.array_equal(pcm16(seen["vad"]), seen["det"]), "при звуке это один и тот же сигнал")
     ear.close()
 
 
@@ -859,6 +924,7 @@ def main():
     check_seek()
     check_vad()
     check_post_once()
+    check_same_audio()
     check_pipeline()
     print("самопроверка пройдена")
     return 0

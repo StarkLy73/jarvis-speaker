@@ -120,6 +120,9 @@ class Hearing:
         self._clean = np.zeros(0, np.float32)
         self._clean_raw = np.zeros(0, np.float32)
         self._clean_ref = None
+        self._models_used = False
+        self._models_audio = np.zeros(0, np.float32)
+        self._models_floor = None
         self.word = ""
         self._echo = False
         self._last_voiced = False
@@ -551,7 +554,16 @@ class Hearing:
             )
         angles = self.seek.probe_angles()
         e = beam_speech(x, angles, self.proc_rate)
-        az = self.seek.step(angles, e, n, self.proc_rate, ref_e)
+        # Сначала речь на том луче, который уже стоит. Silero на круге
+        # для голоса в комнате достаточен: по нему сразу выбирается сторона.
+        mono = self._mono(self.delays, n)
+        self._clean_used = False
+        self._models_used = False
+        self._last_voiced = self._hear_speech(mono)
+        az = self.seek.step(
+            angles, e, n, self.proc_rate, ref_e,
+            speech=bool(self._last_voiced), require_speech=True,
+        )
         self._side_hold = 0 if self.seek.holding else None
         if az is None:
             self.delays = np.zeros(self.channels, np.float64)
@@ -563,14 +575,6 @@ class Hearing:
             self.azimuth = float(az)
             err = np.arctan2(np.sin(self.angles - self.azimuth), np.cos(self.angles - self.azimuth))
             self.beam = int(np.argmin(np.abs(err)))
-        mono = self._mono(self.delays, n)
-        self._clean_used = False
-        self._last_voiced = self._hear_speech(mono)
-        if not self._last_voiced:
-            self.seek.loosen()
-            self.delays = np.zeros(self.channels, np.float64)
-            self.azimuth = None
-            self.beam = 0
         self._mark_aim()
         heard = self._feed_wake(mono)
         hint = float(getattr(self.detector, "live", 0.0) or 0.0)
@@ -752,18 +756,20 @@ class Hearing:
         self._clean_used = True
         return self._clean, self._clean_raw, self._clean_ref
 
-    def _feed_wake(self, mono: np.ndarray) -> bool:
-        # При музыке детектор получает остаток после эха, поднятый к обычному
-        # уровню слова. Общий нормализатор здесь режет и голос, и остаток вместе.
+    def _for_models(self, mono: np.ndarray) -> np.ndarray:
+        """Один кадр после нормализации. Его слышат и Silero, и детектор слова.
+
+        Повтор в этом же кадре отдаёт тот же массив: второй проход сдвинул бы усиление.
+        Пока играет колонка, это остаток постфильтра, поднятый к уровню слова.
+        В тишине — луч на 16 кГц после общего нормализатора.
+        """
+        if self._models_used:
+            return self._models_audio
         if self._echo:
             heard_m, _, _ = self._echo_clean(mono)
-            # Страница слышит тот же подъём, что и детектор. Считается один раз:
-            # второй проход сдвинул бы усиление.
             raised = self.wake_boost.apply(heard_m) if len(heard_m) else heard_m
-            if len(raised):
-                self.ear_heard = pcm16(raised).tobytes()
-            # Пока весь тракт ещё не приглушил музыку, детектор её не слышит:
-            # подъём до уровня слова принял бы остаток за кодовое слово.
+            # Пока весь тракт ещё не приглушил музыку, модели её не слышат:
+            # подъём до уровня слова принял бы остаток за речь.
             # Держим уже открытый тракт, когда слово на секунду делает кадр громче.
             live = erle_db(self.bank)
             talk = any(flt.double_talk for flt in self.bank.filters)
@@ -778,7 +784,17 @@ class Hearing:
         else:
             out = self._to16(mono, streaming=True)
             floor = None
-        return self._detector_pcm(out, floor=floor)
+        out = np.asarray(out, np.float32).reshape(-1)
+        if len(out):
+            self.ear_heard = pcm16(out).tobytes()
+        self._models_audio = out
+        self._models_floor = floor
+        self._models_used = True
+        return out
+
+    def _feed_wake(self, mono: np.ndarray) -> bool:
+        out = self._for_models(mono)
+        return self._detector_pcm(out, floor=self._models_floor)
 
     def _detector_pcm(self, out: np.ndarray, floor=None) -> bool:
         if len(out) == 0:
@@ -826,6 +842,7 @@ class Hearing:
     def _watch_score(self, x: np.ndarray) -> None:
         """В хвосте проверки модель считается дальше, новое слово здесь не открывается."""
         self._clean_used = False
+        self._models_used = False
         self._feed_wake(self._mono(self.delays, len(x)))
 
     def _again(self, x: np.ndarray) -> bool:
@@ -879,6 +896,7 @@ class Hearing:
     def _track(self, x: np.ndarray) -> Step:
         mono = self._mono(self.delays, len(x))
         self._clean_used = False
+        self._models_used = False
         # В тишине кадр один раз уходит в 16 кГц и этот же кусок слышит детектор.
         # Второй проход тем же прореживателем брал хвост кадра за его начало,
         # и речь после кодового слова щёлкала каждые 20 мс.
@@ -886,8 +904,8 @@ class Hearing:
         if self._echo:
             opened = self._again(x)
         else:
-            leveled = self._to16(mono, streaming=True)
-            opened = self._detector_pcm(leveled) and self._open_on_score()
+            leveled = self._for_models(mono)
+            opened = self._detector_pcm(leveled, floor=self._models_floor) and self._open_on_score()
         if opened:
             self._mark_aim()
             return Step("confirm", self.azimuth, word=self.word)
@@ -970,13 +988,14 @@ class Hearing:
     def _hear_speech(self, mono: np.ndarray) -> bool:
         """Человек на луче. Свой голос из опоры речью не считается.
 
-        Пока колонка играет, Silero слышит луч после постфильтра.
-        Похожесть на опору считается по лучу до него.
+        Silero слышит тот же кадр, что и детектор кодового слова, уже после
+        нормализации. Похожесть на опору считается по лучу до постфильтра.
         """
+        heard = self._for_models(mono)
         if not self._echo:
-            return self.speech.feed(mono, None, self.proc_rate, False)
-        clean, raw, ref = self._echo_clean(mono)
-        return self.speech.feed(clean, ref, OUT_RATE, self._toward_speaker(), raw=raw)
+            return self.speech.feed(heard, None, OUT_RATE, False)
+        _, raw, ref = self._echo_clean(mono)
+        return self.speech.feed(heard, ref, OUT_RATE, self._toward_speaker(), raw=raw)
 
     def _toward_speaker(self) -> bool:
         """Луч смотрит туда же, откуда приходит звук динамика."""

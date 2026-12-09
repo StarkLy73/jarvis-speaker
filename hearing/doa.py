@@ -233,6 +233,9 @@ class TalkerSeek:
 
     ONSET = 1.7
     QUIET_ONSET = 1.45
+    # Silero уже сказал «речь». Сторона чуть громче остальных — этого хватает:
+    # голос в комнате с полутора метров редко даёт контраст 1.45.
+    VOICE_ONSET = 1.08
     RELEASE = 1.20
     SILENCE_S = 0.40
     SPEECH_S = 0.12
@@ -269,6 +272,9 @@ class TalkerSeek:
         self._run_i = None
         self._miss = 0
         self._above = 0
+        self._hold = 0
+        self._mean = None
+        self._err = 0.0
 
     @staticmethod
     def _circ(a: int, b: int, n: int) -> int:
@@ -303,9 +309,9 @@ class TalkerSeek:
         """Куда смотреть в этом кадре: грубые стороны, шаг уточнения и память."""
         out = [float(a) % (2.0 * math.pi) for a in self._coarse]
         extra: list[float] = []
-        if self._phase == "refine" and self._center is not None:
-            step = math.radians(self._step)
-            for k in (-1.0, -0.5, 0.5, 1.0):
+        if self._phase != "idle" and self._center is not None:
+            step = math.radians(max(float(self._step), 5.0))
+            for k in (-2.0, -1.0, -0.5, 0.5, 1.0, 2.0):
                 extra.append((float(self._center) + k * step) % (2.0 * math.pi))
         extra.extend(float(a) for a in self.memory)
         for az in extra:
@@ -345,43 +351,92 @@ class TalkerSeek:
         best = float(coarse_field[k])
         center = float(self._coarse[k])
         step = 22.5
+        # Память уточняет только ту же сторону. Чужой запомненный азимут
+        # при слабом контрасте комнаты громкий почти так же и уводил луч.
         if self.memory and best > 0.0:
-            scored = []
+            near = []
             for az in self.memory:
-                scored.append((float(field[self._nearest(angles, az)]), float(az)))
-            mv, ma = max(scored)
-            if mv >= self.MEMORY_KEEP * best:
-                center = ma
-                step = 10.0
+                if abs(math.degrees(angle_diff(az, center))) <= 40.0:
+                    near.append((float(field[self._nearest(angles, az)]), float(az)))
+            if near:
+                mv, ma = max(near)
+                if mv >= self.MEMORY_KEEP * best:
+                    center = ma
+                    step = 10.0
         self._center = center
         self._step = step
         self._phase = "refine"
         self.azimuth = center
         self._quiet = 0
+        self._hold = 0
+        self._mean = center
+        self._err = 0.0
 
-    def _approach(self, angles: np.ndarray, field: np.ndarray) -> None:
-        """Один шаг последовательного приближения: шаг угла делится пополам."""
-        limit = math.radians(self._step + 1.0)
+    def _local_best(self, angles: np.ndarray, field: np.ndarray, limit: float) -> int:
+        """Самый громкий луч не дальше limit от текущего центра."""
         cands = [
             i for i in range(len(angles))
-            if abs(angle_diff(float(angles[i]), float(self._center))) <= limit
+            if angle_diff(float(angles[i]), float(self._center)) <= limit
         ]
         if not cands:
-            cands = list(range(len(angles)))
-        best = max(
+            cands = [self._nearest(angles, float(self._center))]
+        return max(
             cands,
-            key=lambda i: (float(field[i]), -abs(angle_diff(float(angles[i]), float(self._center)))),
+            key=lambda i: (float(field[i]), -angle_diff(float(angles[i]), float(self._center))),
         )
+
+    def _approach(self, angles: np.ndarray, field: np.ndarray) -> None:
+        """Подходит к речи внутри текущего шага. Шаг делится пополам не каждый кадр.
+
+        Иначе уточнение заканчивается за 40 мс, и на странице виден только прыжок.
+        """
+        limit = math.radians(self._step + 1.0)
+        best = self._local_best(angles, field, limit)
         self._center = float(angles[best]) % (2.0 * math.pi)
         self.azimuth = self._center
+        self._hold += 1
+        if self._hold < 4:
+            return
+        self._hold = 0
+        self._step *= 0.5
         if self._step <= 6.0:
             snapped = self._snap5(self._center)
             self._center = snapped
             self.azimuth = snapped
             self.remember(snapped)
             self._phase = "lock"
-        else:
-            self._step *= 0.5
+
+    def _accumulate(self, angles: np.ndarray, field: np.ndarray) -> None:
+        """Средняя точка внутри текущего шага. Шаг сужается, когда оценки сходятся.
+
+        Каждый кадр речи сдвигает среднюю к лучшему лучу в окне, не дальше
+        самого шага. Далёкий всплеск в среднее не входит. Средняя может
+        медленно ехать, если человек перешёл.
+        """
+        if self._mean is None:
+            self._mean = float(self._center)
+        limit = math.radians(max(float(self._step), 5.0))
+        best = self._local_best(angles, field, limit)
+        target = float(angles[best])
+        delta = (target - float(self._mean) + math.pi) % (2.0 * math.pi) - math.pi
+        if abs(delta) > limit:
+            delta = math.copysign(limit, delta)
+        self._mean = (float(self._mean) + 0.30 * delta) % (2.0 * math.pi)
+        self._center = self._mean
+        self.azimuth = self._mean
+        self._err = 0.85 * float(self._err) + 0.15 * abs(delta)
+        self._hold += 1
+        if self._hold < 5 or self._err >= math.radians(max(self._step, 5.0) * 0.55):
+            return
+        self._hold = 0
+        if self._step <= 5.0:
+            self.remember(self._snap5(self._mean))
+            self._phase = "lock"
+            return
+        self._step = max(5.0, float(self._step) * 0.5)
+        if self._step <= 5.0:
+            self.remember(self._snap5(self._mean))
+            self._phase = "lock"
 
     def _to_idle(self) -> None:
         self._phase = "idle"
@@ -393,6 +448,9 @@ class TalkerSeek:
         self._run_i = None
         self._miss = 0
         self._above = 0
+        self._hold = 0
+        self._mean = None
+        self._err = 0.0
 
     def loosen(self) -> None:
         """Кадр не человек. Захват снимается, запомненные азимуты остаются."""
@@ -400,11 +458,15 @@ class TalkerSeek:
         self.holding = False
 
     def step(self, angles: np.ndarray, energy: np.ndarray, n: int, rate: int,
-             ref_energy: float | None = None):
+             ref_energy: float | None = None, speech: bool = False,
+             require_speech: bool = False):
         """Азимут луча или None, если кадр всенаправленный.
 
         angles и energy — одна и та же сетка, которую отдал probe_angles.
         ref_energy — полоса речи опоры. С ней громкость трека не выглядит речью.
+        speech — Silero уже слышит человека. Тогда сторона берётся с этого
+        кадра, без ожидания 120 мс и без порога для щелчка.
+        require_speech — круг, пока модели нет речи. Одинаково с эхом и без.
         """
         angles = np.asarray(angles, np.float64).reshape(-1)
         energy = np.asarray(energy, np.float64).reshape(-1)
@@ -442,7 +504,12 @@ class TalkerSeek:
         coarse_field = self._coarse_field(angles, field)
         best = int(np.argmax(coarse_field))
         need = self.ONSET if use_ref else self.QUIET_ONSET
-        voice = bool((not use_ref or music) and self._contrast(coarse_field, best) >= need)
+        if speech:
+            need = min(need, self.VOICE_ONSET)
+        voice = bool(
+            self._contrast(coarse_field, best) >= need
+            and (speech or not use_ref or music)
+        )
         if voice:
             self._miss = 0
             if self._run_i is None or self._circ(best, self._run_i, len(coarse_field)) > self._near(len(coarse_field)):
@@ -455,19 +522,35 @@ class TalkerSeek:
                 self._run = 0
                 self._run_i = None
         if self._phase == "idle":
-            if voice and self._run >= int(self.SPEECH_S * rate):
+            wait = n if speech else int(self.SPEECH_S * rate)
+            # Без речи круг и в тишине, и при эхе. Громкий угол комнаты
+            # сам по себе направление не открывает.
+            allow = speech or not require_speech
+            if allow and voice and self._run >= wait:
                 self._begin(angles, field, coarse_field)
             else:
                 self.azimuth = None
         elif self._phase == "refine":
-            if not voice and self._miss > 1:
+            if speech:
+                self._quiet = 0
+                self._accumulate(angles, field)
+            elif require_speech:
+                self._quiet += n
+                if self._quiet >= int(self.SILENCE_S * rate):
+                    self._to_idle()
+            elif not voice and self._miss > 10:
                 self._to_idle()
             else:
                 self._approach(angles, field)
         else:
-            held = self._nearest(self._coarse, float(self._center))
+            held = self._nearest(self._coarse, float(self._center if self._center is not None else 0.0))
             live = self._contrast(coarse_field, held)
-            if use_ref:
+            if speech:
+                live_ok = True
+                self._accumulate(angles, field)
+            elif require_speech:
+                live_ok = False
+            elif use_ref:
                 live_ok = bool(music and live >= self.RELEASE and float(coarse_field[held]) >= self.RELEASE)
             else:
                 live_ok = bool(live >= self.RELEASE)

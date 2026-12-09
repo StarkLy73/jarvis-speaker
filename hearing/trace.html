@@ -43,7 +43,7 @@
 </style>
 <main>
   <h1>Микрофонный тракт</h1>
-  <p>Детектор, направление луча и звук детектора идут по одной шкале времени. Фиолетовое кольцо — луч смотрит во все стороны. Зелёные точки — в этом кадре услышана речь.</p>
+  <p>Детектор, направление луча и звук детектора идут по одной шкале времени. Пока колонка слушает все стороны, на круге нет стрелки. Стрелка появляется, когда направление речи уже найдено.</p>
   <p id="status">жду кадры</p>
   <div class="grid">
     <div class="sync">
@@ -73,50 +73,10 @@
       <h2>Откуда звук</h2>
       <canvas id="rose"></canvas>
       <ul class="legend">
-        <li><i class="circle"></i>луч во все стороны</li>
-        <li><i class="beam"></i>луч сейчас</li>
-        <li><i class="speech"></i>речь</li>
-        <li><i class="word"></i>принято</li>
-        <li><i class="refine"></i>уточнено</li>
-        <li><i class="miss"></i>не подтвердилось</li>
+        <li><i class="circle"></i>слушает все стороны, без стрелки</li>
+        <li><i class="speech"></i>стрелка — откуда слышна речь</li>
       </ul>
-      <p class="hint">90° — верх кольца, если смотреть на плату сверху. Фиолетовый круг — микрофоны сложены во все стороны, отдельного луча нет.</p>
-    </section>
-    <section>
-      <h2>Эхоподавление</h2>
-      <canvas id="erle"></canvas>
-      <ul class="legend">
-        <li><i class="filter"></i>фильтр, тише микрофона</li>
-        <li><i class="wake"></i>детектор, тише опоры</li>
-      </ul>
-      <p class="hint">Коричневая линия — линейный фильтр: насколько остаток тише микрофона. Жёлтая — луч и постфильтр, уже перед детектором, насколько этот звук тише опоры. Подъём громкости к уровню слова в жёлтую линию не входит.</p>
-    </section>
-  </div>
-  <section class="sound">
-    <h2>Слушание</h2>
-    <canvas id="listen"></canvas>
-    <p class="hint" id="listen-hint">После кодового слова здесь будет звук, который уходит на сервер, и скачок на стыке кадров.</p>
-    <audio controls src="/listen.wav"></audio>
-  </section>
-  <section class="sound">
-    <h2>Решения</h2>
-    <ul class="legend">
-      <li><i class="word"></i>принято</li>
-      <li><i class="refine"></i>уточнено</li>
-      <li><i class="miss"></i>не подтвердилось</li>
-    </ul>
-    <ol id="log"><li class="empty">Пока не было решения.</li></ol>
-  </section>
-  <div class="sound">
-    <section>
-      <h2>До эхоподавления</h2>
-      <p>Музыка, как её слышат микрофоны.</p>
-      <audio controls src="/mic.wav"></audio>
-    </section>
-    <section>
-      <h2>После всех фильтров</h2>
-      <p>Звук детектора: эхо, луч мимо динамика, постфильтр и подъём к уровню слова. Так остаток слышно, а не только на графике.</p>
-      <audio controls src="/audio.wav"></audio>
+      <p class="hint">90° — верх кольца, если смотреть на плату сверху. Стрелка появляется только когда направление речи уже найдено.</p>
     </section>
   </div>
 </main>
@@ -406,6 +366,27 @@ function polar(cx, cy, deg, radius) {
   const rad = deg * Math.PI / 180;
   return [cx + Math.cos(rad) * radius, cy - Math.sin(rad) * radius];
 }
+function strokeArrow(g, cx, cy, deg, radius) {
+  const [px, py] = polar(cx, cy, deg, radius);
+  const dx = px - cx;
+  const dy = py - cy;
+  const len = Math.hypot(dx, dy) || 1;
+  const ux = dx / len;
+  const uy = dy / len;
+  const head = 14;
+  const wing = 7;
+  const hx = px - ux * head;
+  const hy = py - uy * head;
+  g.beginPath();
+  g.moveTo(cx, cy);
+  g.lineTo(hx, hy);
+  g.moveTo(px, py);
+  g.lineTo(hx + -uy * wing, hy + ux * wing);
+  g.lineTo(hx - -uy * wing, hy - ux * wing);
+  g.closePath();
+  g.stroke();
+  g.fill();
+}
 function drawListen(data) {
   const {g, w, h} = fit(document.getElementById("listen"));
   g.clearRect(0, 0, w, h);
@@ -474,20 +455,7 @@ function drawRose(data) {
     const [px, py] = polar(cx, cy, deg, r + 16);
     g.fillText(text, px, py);
   });
-  const now = axisEnd(data);
-  const recent = (data.scores || []).filter((p) => p[2] != null && p[0] >= now - 20000);
-  recent.forEach((p, i) => {
-    const [px, py] = polar(cx, cy, p[2], r * 0.92);
-    g.fillStyle = "rgba(158, 203, 255, " + (0.18 + 0.6 * (i + 1) / recent.length) + ")";
-    g.beginPath();
-    g.arc(px, py, 2.4, 0, Math.PI * 2);
-    g.fill();
-  });
   if (data.azimuth == null) {
-    g.fillStyle = "rgba(201, 166, 255, 0.16)";
-    g.beginPath();
-    g.arc(cx, cy, r, 0, Math.PI * 2);
-    g.fill();
     g.strokeStyle = CIRCLE;
     g.lineWidth = 3;
     g.beginPath();
@@ -496,58 +464,17 @@ function drawRose(data) {
     g.fillStyle = CIRCLE;
     g.font = "13px sans-serif";
     g.textAlign = "center";
-    g.fillText("во все стороны", cx, cy);
-    if (data.speech) {
-      g.fillStyle = SPEECH;
-      g.fillText("речь", cx, cy + 18);
-    }
+    g.fillText("все стороны", cx, cy);
   } else {
-    const [px, py] = polar(cx, cy, data.azimuth, r);
-    g.strokeStyle = data.speech ? SPEECH : BEAM;
-    g.lineWidth = data.speech ? 3 : 2;
-    g.beginPath();
-    g.moveTo(cx, cy);
-    g.lineTo(px, py);
-    g.stroke();
-    if (data.speech) {
-      g.fillStyle = SPEECH;
-      g.font = "13px sans-serif";
-      g.textAlign = "center";
-      g.fillText("речь", cx, cy + r * 0.42);
-    }
+    g.strokeStyle = SPEECH;
+    g.fillStyle = SPEECH;
+    g.lineWidth = 3;
+    g.lineJoin = "round";
+    strokeArrow(g, cx, cy, data.azimuth, r);
+    g.font = "13px sans-serif";
+    g.textAlign = "center";
+    g.fillText(Math.round(data.azimuth) + "°", cx, cy);
   }
-  const events = data.events || [];
-  const latest = events.length ? events[events.length - 1] : null;
-  events.forEach((e) => {
-    if (e !== latest && e.ms < now - 20000) return;
-    const big = e === latest;
-    const color = kindColor(e.kind);
-    if (e.coarse != null && e.azimuth != null && angDiff(e.coarse, e.azimuth) > 8) {
-      const [px, py] = polar(cx, cy, e.coarse, r * 0.72);
-      g.strokeStyle = color;
-      g.lineWidth = 1.5;
-      g.beginPath();
-      g.arc(px, py, big ? 6 : 4, 0, Math.PI * 2);
-      g.stroke();
-    }
-    const deg = e.azimuth != null ? e.azimuth : e.coarse;
-    if (deg == null) return;
-    const [px, py] = polar(cx, cy, deg, r);
-    g.fillStyle = color;
-    g.beginPath();
-    g.arc(px, py, big ? 7 : 4.5, 0, Math.PI * 2);
-    g.fill();
-    if (e.kind === "miss") {
-      g.strokeStyle = "#1b1e22";
-      g.lineWidth = 1.5;
-      g.beginPath();
-      g.moveTo(px - 3, py - 3);
-      g.lineTo(px + 3, py + 3);
-      g.moveTo(px + 3, py - 3);
-      g.lineTo(px - 3, py + 3);
-      g.stroke();
-    }
-  });
   g.textAlign = "left";
   g.textBaseline = "alphabetic";
 }
@@ -602,36 +529,9 @@ function render(data) {
     bits.push("на графике момент " + sec + " с назад");
   }
   document.getElementById("status").textContent = bits.join(" · ");
-  const hint = document.getElementById("listen-hint");
-  if (hint) {
-    const rate = data.rate ? data.rate + " Гц" : "—";
-    const norm = data.norm_db == null ? "—" : (data.norm_db > 0 ? "+" : "") + Number(data.norm_db).toFixed(1) + " дБ";
-    const level = data.listen_db == null ? "—" : Number(data.listen_db).toFixed(1) + " дБ";
-    const edge = data.listen_edge == null ? "—" : "×" + Number(data.listen_edge).toFixed(1);
-    const delays = (data.delays || []).map((v) => Number(v).toFixed(1)).join(", ") || "—";
-    hint.textContent = "Тракт " + rate + " · нормализатор " + norm +
-      " · уровень " + level + " · стык кадров " + edge +
-      " · задержки луча " + delays +
-      ". Синяя линия — уровень от 0 до −80 дБ, красная — во сколько раз стык громче обычного шага. Ровная речь около ×1.";
-  }
-  const events = data.events || [];
-  const log = document.getElementById("log");
-  if (!events.length) {
-    log.innerHTML = "<li class='empty'>Пока не было решения. Скажите слово поверх музыки.</li>";
-  } else {
-    log.innerHTML = events.slice().reverse().map((e) => {
-      const ms = e.wait_ms != null ? e.wait_ms + " мс" : "—";
-      const color = kindColor(e.kind);
-      return "<li><b style=\"color:" + color + "\">" + ms + "</b>" +
-        "<span><span style=\"color:" + color + "\">" + kindName(e.kind) + "</span> · " + ago(e.ms, data.now || e.ms) + "</span>" +
-        "<p>" + decisionText(e) + "</p></li>";
-    }).join("");
-  }
   drawScore(data);
   drawAim(data);
   drawWave(data);
-  drawErle(data);
-  drawListen(data);
   drawRose(data);
 }
 async function tick() {
