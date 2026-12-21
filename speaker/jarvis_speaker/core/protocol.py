@@ -159,7 +159,17 @@ class Protocol:
                 except (TypeError, ValueError):
                     pass
             elif t == "phase":
-                log.debug("Сообщение phase пока не используется")
+                # Сервер сообщает фазу реплики: «думаю» держится, пока считается ответ
+                # (в том числе после короткого подтверждения), а «говорю» включается
+                # только по настоящему звуку (tts_start) или явной фазе speak.
+                ph = str(m.get("phase") or "")
+                tr = app.turn
+                if tr is not None and m.get("turn") in (None, "-", tr.get("id")) \
+                        and tr.get("confirmed", True):
+                    if ph in ("stt", "llm", "think"):
+                        app.resolver.update(phase="think")
+                    elif ph == "speak":
+                        app.resolver.update(phase="speak")
             else:
                 log.debug("Неизвестный тип сообщения: %s", t)
 
