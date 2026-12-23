@@ -17,9 +17,9 @@ log = logging.getLogger("hearing.wake")
 
 SR = 16000
 STEP = 1280
-# Слово 0,4–0,6 с. Кадр модели — 80 мс, поэтому трёх подряд достаточно,
-# чтобы одиночный всплеск не считался словом.
-STREAK = 3
+# Слово 0,4–0,6 с. Кадр модели — 80 мс. Пять подряд — это 0,4 с над порогом:
+# короткий всплеск гаснет раньше и словом не считается.
+STREAK = 5
 MEL_CONTEXT = 160 * 3
 MEL_MAX = 10 * 97
 FEAT_MAX = 120
@@ -192,7 +192,7 @@ class WakeWord:
         self.hit_at = 0.0
         self._open_at = {n: 0.0 for n in paths}
         if self.ready:
-            log.info("Кодовое слово: %s", ", ".join(self.words))
+            log.info("Кодовое слово: %s, кадров подряд %d", ", ".join(self.words), self.patience)
         elif paths and mel is not None and emb is not None:
             log.info("Файлы кодового слова есть, расчёт не запущен")
         else:
