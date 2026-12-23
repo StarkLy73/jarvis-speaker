@@ -33,6 +33,14 @@ class Settings:
                     app.volume.remember(sounds=lv)
             except (TypeError, ValueError):
                 log.warning("Сервер прислал непонятный уровень звуков: %r", c["sounds_volume"])
+        if "music_duck" in c:
+            # 1.6.0: сервер сам приглушает музыку (wake_heard/wake_heard_end) и паузит
+            # радио. Старый сервер этого ключа не шлёт — остаётся локальное приглушение.
+            want = str(c.get("music_duck")) == "server"
+            if want != app.music_duck_server:
+                app.music_duck_server = want
+                log.info("Музыку на время слушания приглушает %s",
+                         "сервер" if want else "колонка")
         if isinstance(c.get("volume_hw"), dict):
             # amixer — не в потоке связи
             threading.Thread(target=app._apply_volume_hw, args=(c["volume_hw"],), daemon=True).start()

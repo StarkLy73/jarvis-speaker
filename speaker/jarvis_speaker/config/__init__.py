@@ -68,7 +68,7 @@ DEFAULTS = {
               # 0.11.2: заглушка без датчиков — true (все величины) или список, напр. ["co2", "p"]
               "stub": False, "stub_base": {}},
     # телевизор (tv.py): Kodi на этой Pi. "auto" — следить за HDMI и Kodi; без них ничего не делает
-    "tv": {"enabled": "auto", "kodi_port": 9090, "kodi_home": "", "duck": 0.25, "restore_s": 1.2, "caption_lag_s": 0.12, "font": "auto",
+    "tv": {"enabled": "auto", "kodi_port": 9090, "kodi_home": "", "duck": 0.25, "restore_s": 0.5, "caption_lag_s": 0.12, "font": "auto",
            "screensaver": True, "screensaver_min": 3, "language": "ru", "country": "",
            "audio_device": "auto", "enable_addons": ["inputstream.adaptive", "repository.jellyfin.kodi"],
            "install_addons": ["plugin.video.youtube", "plugin.video.jellyfin"]},

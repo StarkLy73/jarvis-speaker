@@ -57,12 +57,25 @@ class Protocol:
                     # иначе обрыв трека гасит «слушаю» сразу после слова.
                     app._media_id = m.get("id", "")
                     app._ensure_song_report()
-                    if app.turn is not None:
+                    if app.music_duck_server:
+                        # 1.6.0: приглушение ведёт локальный env потока по команде сервера
+                        app._media_ducked = None
+                        if app.music_duck_on:
+                            # музыка продолжается/началась во время диалога — сразу тише
+                            app.out.fade_gain(app.dialog.music_duck_gain(), 0.0, app._media_id)
+                            app._music_restore_pending = False
+                        elif app._music_restore_pending:
+                            # диалог закончился, пока музыка была на паузе:
+                            # новый поток начинаем тихим и плавно поднимаем за 0,5 с
+                            app.out.fade_gain(1.0, RESTORE_S, app._media_id,
+                                              start=app.dialog.music_duck_gain())
+                            app._music_restore_pending = False
+                    elif app.turn is not None:
                         app._media_ducked = app._media_id
                         app.out.fade_gain(0.0, DUCK_S, app._media_id)
                     elif app._media_ducked:
                         # прошлый трек приглушали. Этот сервер снова прислал музыку:
-                        # громкость поднимается к обычной за секунду.
+                        # громкость поднимается к обычной за 0,5 с.
                         app.out.fade_gain(1.0, RESTORE_S, app._media_id, start=0.0)
                         app._media_ducked = None
                 else:
@@ -127,6 +140,9 @@ class Protocol:
                 if m.get("name") == "wake":
                     log.info("Команда с сервера: разбудить")
                     app._remote_wake = True
+                elif m.get("name") == "music_duck":
+                    # 1.6.0: сервер приглушает/возвращает музыку на диалоге (0,1 / 0,5 с)
+                    app.dialog.server_music_duck(bool(m.get("on")), m.get("seconds"))
                 elif m.get("name") == "meteo_frc":
                     try:
                         app.meteo.request_frc(int(m.get("ppm", 420)))

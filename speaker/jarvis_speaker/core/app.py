@@ -63,6 +63,9 @@ class App:
         self._follow_stream = None           # поток ответа, после которого слушаем без кодового слова
         self._media_id = None                # сейчас играет радио или своя музыка (tts_start media)
         self._media_ducked = None            # этот поток приглушён на время слушания
+        self.music_duck_server = False       # 1.6.0: музыку приглушает сервер (welcome.config music_duck=server)
+        self.music_duck_on = False           # сейчас музыка приглушена на диалоге (локальный env потока)
+        self._music_restore_pending = False  # музыка вернулась во время паузы: плавно поднять при старте потока
         self._wake_gen = 0                   # меняется при каждом сбросе детектора
         # сервер (welcome/config_update «listen»): строгость слова и перебивание.
         # Проверку кодового слова колонка не ждёт: «слушаю» — сразу после своего детектора.
@@ -217,6 +220,8 @@ class App:
                 "volume": "speaker",         # громкость применяет колонка: сервер шлёт звук без масштабирования
                 "volume_hw": 1,              # 0.12.0: системная громкость платы (регулятор ALSA), потолок с сервера
                 "sounds_volume": 1,          # 0.12.0: уровень своих тонов из панели («Системные звуки»)
+                "volume_scale": "log25",     # 1.6.0: кривая громкости −12…0 дБ (ползунок в нуле не выключает звук)
+                "music_duck": "server",      # 1.6.0: музыку приглушает сервер (wake_heard/wake_heard_end)
                 "leds": lc["count"] if lc["enabled"] else 0,
                 "wake": self._wake_caps(), "board": profile_name,
                 "training": True,            # 0.7.0: режим обучения по команде сервера

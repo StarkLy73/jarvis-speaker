@@ -22,8 +22,9 @@ from jarvis_speaker.wake.confirm import POST_MS, CommandCapture, confirm_pcm
 from jarvis_speaker.wake.level import WakeNorm
 from jarvis_speaker.wake.oww import model_window_samples
 
-DUCK_S = 0.5          # музыка уходит в тишину, когда слово принято поверх неё
-RESTORE_S = 1.0       # и возвращается к прежней громкости после разговора
+DUCK_S = 0.1          # музыка уходит в тишину за 0,1 с, когда слово принято поверх неё
+                      # (новый сервер приглушает сам ещё быстрее — по wake_heard)
+RESTORE_S = 0.5       # и возвращается к прежней громкости за 0,5 с после разговора
 
 if TYPE_CHECKING:
     from .app import App
@@ -66,6 +67,44 @@ class Dialog:
         self.wake_norm = WakeNorm()
         self._pending = None
         self._heard_cue = False
+        self._early_wake_word = None        # слово, уже сообщённое серверу (wake_heard) до turn_start
+
+    def _announce_wake(self, word: str = "") -> None:
+        """Сообщить серверу о кодовом слове заранее, до turn_start.
+
+        1.6.0: сервер по wake_heard успевает приглушить музыку за 0,1 с, пока
+        колонка ещё проверяет слово или записывает фразу. То же слово повторно
+        не шлём; если висело другое — сначала закрываем его (wake_heard_end).
+        """
+        app = self.app
+        if app.training or getattr(app, "link", None) is None:
+            return
+        word = word or ""
+        if self._early_wake_word == word:
+            return
+        if self._early_wake_word is not None:
+            self._end_early_wake()
+        self._early_wake_word = word
+        app.link.send_json("event", name="wake_heard", data={"word": word})
+        # 1.6.0: музыку локально приглушаем сразу по детекции — буфер колонки ~1 с,
+        # команда сервера дойдёт позже и только для остальных колонок
+        if app.music_duck_server:
+            self.server_music_duck(True)
+
+    def _end_early_wake(self) -> None:
+        """Раннее слово не привело к реплике: закрыть его и дать серверу вернуть музыку."""
+        app = self.app
+        if self._early_wake_word is None:
+            return
+        self._early_wake_word = None
+        if not app.training and getattr(app, "link", None) is not None:
+            app.link.send_json("event", name="wake_heard_end", data={})
+        if app.music_duck_server:
+            self.server_music_duck(False)
+
+    def _clear_early_wake(self) -> None:
+        """Снять раннее слово без сообщения: turn_start уже уведомил сервер."""
+        self._early_wake_word = None
 
     def abort_turn(self, **facts):
         """Связь потеряна или диалог сорван: гасим всё, что связано с ним."""
@@ -81,6 +120,7 @@ class Dialog:
         app._reset_wake()
         self._drop_beam()
         self._ask_hearing_release()
+        self._end_early_wake()
         app.resolver.update(phase=None, **facts)
 
 
@@ -119,6 +159,7 @@ class Dialog:
             app._reset_wake()
             self._drop_beam()
             self._ask_hearing_release()
+            self._end_early_wake()
             app.resolver.update(phase=None, error_until=time.time() + 1.5)
             app._set_timer("err", 1.6, app.resolver.refresh)
 
@@ -221,6 +262,9 @@ class Dialog:
                 self._cut_for_wake(det)
                 return
             if app.turn is None and gen == app._wake_gen and app._can_listen():
+                if heard:
+                    # 1.6.0: заранее сказать серверу о слове — он успевает приглушить музыку
+                    self._announce_wake(getattr(det, "word", ""))
                 if heard and self._beam_on() and getattr(det, "word", "") not in ("manual", "panel") and not (remote and not heard):
                     self._arm_confirm(det, gen)
                     return
@@ -229,16 +273,66 @@ class Dialog:
                 log.info("Кодовое слово проигнорировано: состояние изменилось")
                 app.feed.event("ignored", state="изменилось, пока считали")
 
+    def music_duck_gain(self) -> float:
+        """Множитель потока музыки, чтобы абсолютная громкость стала минимальной (≈25%, −12 дБ)."""
+        app = self.app
+        min_level = 10 ** (-12.0 / 20.0)
+        try:
+            db = float(app.volume.total_db())
+            level = 10 ** (db / 20.0) if db > -1000 else 0.0
+        except Exception:  # noqa: BLE001
+            level = 0.0
+        return min(1.0, min_level / max(level, min_level))
+
+    def server_music_duck(self, on: bool, seconds=None, restore_seconds=None) -> None:
+        """Локальное приглушение музыки по команде сервера (колонка 1.6.0+, music_duck=server).
+
+        Вниз — за 0.1 с до минимальной абсолютной громкости (25% полной шкалы),
+        вверх — за 0.5 с. Работает по уже присланному потоку, поэтому слышно сразу,
+        без задержки на буфер ~1 с. Если музыка на паузе (идёт речь), состояние
+        запоминается и применится к следующему потоку музыки.
+        """
+        app = self.app
+        if not app.music_duck_server:
+            return
+        if on:
+            if app.music_duck_on:
+                return
+            app.music_duck_on = True
+            app._music_restore_pending = False
+            sid = app._media_id
+            if sid:
+                secs = DUCK_S if seconds is None else max(0.0, float(seconds))
+                gain = self.music_duck_gain()
+                app.out.fade_gain(gain, secs, sid)
+                log.info("Музыка тише (%.0f%% полной шкалы) за %.1f с", gain * 100, secs)
+            return
+        if not app.music_duck_on and not app._music_restore_pending:
+            return
+        app.music_duck_on = False
+        secs = RESTORE_S if restore_seconds is None else max(0.0, float(restore_seconds))
+        if restore_seconds is None and seconds is not None:
+            secs = max(0.0, float(seconds))
+        sid = app._media_id
+        if sid and app.out.playing_id() == sid:
+            app.out.fade_gain(1.0, secs, sid)
+            app._music_restore_pending = False
+            log.info("Музыка возвращается за %.1f с", secs)
+        else:
+            app._music_restore_pending = True
+
     def silence_media(self) -> None:
         """В слушании музыка и речь становятся тише. Поток музыки не трогаем.
 
         Что играть и когда остановить — решает сервер. Колонка только уводит
         громкость в тишину и после разговора возвращает её на место.
+        При music_duck_server музыку приглушает сам сервер (PCM-гейн и пауза),
+        колонка лишь затишает поток своей речи (cur != sid).
         """
         app = self.app
         sid = app._media_id
         cur = app.out.playing_id()
-        if sid:
+        if sid and not app.music_duck_server:
             log.info("Слушаю: музыка затихает за %.1f с", DUCK_S)
             app._media_ducked = sid
             app.out.fade_gain(0.0, DUCK_S, sid)
@@ -250,6 +344,9 @@ class Dialog:
     def restore_media(self) -> None:
         """Вернуть приглушённую музыку к той громкости, с которой она играла."""
         app = self.app
+        if app.music_duck_server:
+            app._media_ducked = None        # громкость ведёт сервер, колонка ничего не трогает
+            return
         sid = app._media_ducked
         if not sid or app._media_id != sid or app.out.playing_id() != sid:
             return
@@ -260,6 +357,7 @@ class Dialog:
 
     def _open_turn(self, det, remote, heard):
         app = self.app
+        self._clear_early_wake()            # turn_start сейчас сам уведомит сервер о слове
         self.silence_media()
         if remote and not heard:
             app._start_turn("panel")
@@ -296,6 +394,7 @@ class Dialog:
         arr = getattr(app.mic, "array", None)
         if arr is None:
             cap.finish(False)
+            self._end_early_wake()
             return
         look = det.model_window_samples() if hasattr(det, "model_window_samples") else model_window_samples(16)
         gain = float(getattr(app.mic, "gain", 1.0) or 1.0)
@@ -305,6 +404,7 @@ class Dialog:
             log.exception("луч по кодовому слову")
             arr.release()
             cap.finish(False)
+            self._end_early_wake()
             return
         word = getattr(det, "word", "") or ""
         thr = 0.5
@@ -322,6 +422,7 @@ class Dialog:
             log.info("Кодовое слово не подтвердилось на сдвигах 0/+40/+80 мс: %s",
                      ", ".join(f"{s:.2f}" for s in scores))
             arr.release()
+            self._end_early_wake()
             return
         app.mic.wake_level_db = float(level)
         with app._lock:
@@ -329,6 +430,7 @@ class Dialog:
                 arr.release()
                 app.mic.wake_level_db = None
                 log.info("Кодовое слово проигнорировано: состояние изменилось")
+                self._end_early_wake()
                 return
             self._open_turn(det, False, True)
 
@@ -381,6 +483,7 @@ class Dialog:
                 app.turn = None
             if hasattr(app.wake, "score"):
                 app.wake.score = float(score)
+            self._clear_early_wake()        # turn_start сейчас сам уведомит сервер о слове
             self.silence_media()
             self.start_turn(word or getattr(app.wake, "name", "") or "jarvis", frames=frames)
 
@@ -553,6 +656,7 @@ class Dialog:
         with app._lock:
             if app.turn and app.turn["id"] == tid:
                 app.link.send_json("turn_cancel", turn=tid, reason=code)
+                self._end_early_wake()
                 if not app.turn.get("confirmed", True):
                     # слово так и не подтвердили: никто ничего не видел — тихо выходим
                     log.info("Кодовое слово не подтверждено сервером (%s): жду дальше", code)
@@ -600,6 +704,7 @@ class Dialog:
                 return
             self._heard_cue = True
             self.silence_media()
+            self._announce_wake(word)       # 1.6.0: сервер заранее приглушает музыку
         log.info("Детектор «%s»: слушаю", word or "слово")
         app.resolver.update(phase="listen")
         if app.cfg["sounds"].get("wake_ack", True):
@@ -611,6 +716,7 @@ class Dialog:
         with app._lock:
             cued = self._heard_cue
             self._heard_cue = False
+            self._end_early_wake()          # раннее слово не подтвердилось — сервер вернёт музыку
             if cued and app.turn is None and app.resolver.facts()["phase"] == "listen":
                 app.resolver.update(phase=None)
                 self.restore_media()
