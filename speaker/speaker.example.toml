@@ -180,5 +180,6 @@ install_addons = ["plugin.video.youtube", "plugin.video.jellyfin"]   # из ре
 
 [timeouts]
 think_s = 40
+turn_s = 30              # максимальная длительность одной реплики диалога, с (сторож колонки)
 listen_max_s = 30
 reconnect_max_s = 10

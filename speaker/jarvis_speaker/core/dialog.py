@@ -562,6 +562,11 @@ class Dialog:
             app.link.send_binary(f)
         app._set_timer("maxlisten", app.cfg["timeouts"]["listen_max_s"],
                         lambda: app._on_timeout(tid, "listen_timeout"))
+        # 1.6.1: общий сторож реплики — диалог не может длиться бесконечно,
+        # даже если сервер замолчал или колонка не получила конца потока
+        turn_s = float(app.cfg["timeouts"].get("turn_s", 30) or 0)
+        if turn_s > 0:
+            app._set_timer("turn", turn_s, lambda: app._on_timeout(tid, "turn_timeout"))
 
 
     def _cut_for_wake(self, det):
@@ -786,7 +791,8 @@ class Dialog:
         if str(stream_id).startswith("aec-cal"):
             return                           # свип подстройки эхоподавления: сервер о нём не знает
         app.link.send_json("playback_done", id=stream_id)
-        if stream_id and stream_id == app._own_stream:
+        own = bool(stream_id and stream_id == app._own_stream)
+        if own:
             app._own_stream = None
         if stream_id and stream_id == app._media_id:
             app._media_id = None
@@ -794,7 +800,10 @@ class Dialog:
             app._media_ducked = None
         with app._lock:
             follow = stream_id and stream_id == app._follow_stream
-            if app.resolver.facts()["phase"] == "speak":
+            # 1.6.1: поток ответа этого диалога доигран — реплика закрыта, даже если
+            # сервер после короткого подтверждения оставил фазу «думаю» (phase=think,
+            # и ответа так и не было). Иначе колонка зависает в think без таймеров.
+            if own or app.resolver.facts()["phase"] == "speak":
                 app._end_turn()
             if follow:
                 # пауза, чтобы отзвучал хвост ответа в комнате, и не раньше, чем

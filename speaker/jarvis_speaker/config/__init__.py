@@ -72,7 +72,7 @@ DEFAULTS = {
            "screensaver": True, "screensaver_min": 3, "language": "ru", "country": "",
            "audio_device": "auto", "enable_addons": ["inputstream.adaptive", "repository.jellyfin.kodi"],
            "install_addons": ["plugin.video.youtube", "plugin.video.jellyfin"]},
-    "timeouts": {"think_s": 40, "listen_max_s": 30, "reconnect_max_s": 10},
+    "timeouts": {"think_s": 40, "turn_s": 30, "listen_max_s": 30, "reconnect_max_s": 10},
 }
 
 SEARCH_PATHS = ("/etc/jarvis/speaker.toml", "speaker.toml")
