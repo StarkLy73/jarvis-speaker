@@ -1,0 +1,6 @@
+# Зависимости JARVIS Laptop (Windows, Python 3.11+)
+numpy>=1.24
+onnxruntime>=1.16
+sounddevice>=0.4.6
+Pillow>=10
+websockets>=13
